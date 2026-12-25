@@ -1,0 +1,37 @@
+{
+  "name": "any-sail",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "AnySail — BYOK Chrome AI browser agent extension supporting any LLM via API key or local endpoint.",
+  "scripts": {
+    "dev": "wxt",
+    "build": "wxt build",
+    "zip": "wxt zip",
+    "bridge": "tsx bridge/server.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "e2e:benchmark": "node scripts/e2e-benchmark.mjs",
+    "postinstall": "wxt prepare"
+  },
+  "dependencies": {
+    "lucide-react": "^0.475.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "zod": "^3.24.2",
+    "zustand": "^5.0.3"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.9",
+    "@types/chrome": "^0.0.305",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "tailwindcss": "^4.0.9",
+    "tsx": "^4.23.16",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.7",
+    "wxt": "^0.19.29"
+  }
+}

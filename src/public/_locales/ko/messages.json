@@ -1,0 +1,8 @@
+{
+  "extName": {
+    "message": "AnySail 개인 AI 브라우저 에이전트"
+  },
+  "extDescription": {
+    "message": "API 키나 로컬 CLI로 모든 AI 모델에 직접 연결해 Chrome 사이드 패널에서 웹 작업을 자동화합니다."
+  }
+}

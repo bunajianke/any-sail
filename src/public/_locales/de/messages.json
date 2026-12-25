@@ -1,0 +1,8 @@
+{
+  "extName": {
+    "message": "AnySail - Persönlicher KI-Browser-Agent"
+  },
+  "extDescription": {
+    "message": "Verbinde jede KI per eigenem API-Schlüssel oder lokaler CLI direkt im Chrome-Seitenbereich."
+  }
+}

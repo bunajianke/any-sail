@@ -1,0 +1,8 @@
+{
+  "extName": {
+    "message": "AnySail - Personal AI Browser Agent"
+  },
+  "extDescription": {
+    "message": "Bring your own API key or local CLI to run any AI agent directly inside Chrome Side Panel."
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "extName": {
+    "message": "AnySail 個人 AI 瀏覽器代理"
+  },
+  "extDescription": {
+    "message": "自備 API Key 或本機 CLI 直連任意大型模型，在 Chrome 側邊欄安全自動完成網頁任務。"
+  }
+}

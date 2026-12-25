@@ -1,0 +1,8 @@
+{
+  "extName": {
+    "message": "AnySail - Agente IA Personal para Chrome"
+  },
+  "extDescription": {
+    "message": "Conecta cualquier modelo de IA con tu propia API key o CLI local desde el panel lateral de Chrome."
+  }
+}

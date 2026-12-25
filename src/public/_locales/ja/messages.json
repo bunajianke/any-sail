@@ -1,0 +1,8 @@
+{
+  "extName": {
+    "message": "AnySail パーソナル AI ブラウザエージェント"
+  },
+  "extDescription": {
+    "message": "API キーやローカル CLI で任意の AI に直接接続し、Chrome サイドパネルから Web 操作を自動化。"
+  }
+}
