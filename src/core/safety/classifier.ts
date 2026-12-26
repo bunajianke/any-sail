@@ -57,7 +57,27 @@ export function assessToolRisk(
     case 'go_back':
     case 'ask_user':
     case 'finish_task':
-      return { level: 'low', reason: '只读或导航辅助操作' };
+    case 'eval_extract':
+      return { level: 'low', reason: '只读或受白名单保护的结构化提取操作' };
+
+    case 'run_batch': {
+      const steps = Array.isArray(args.steps)
+        ? (args.steps as Array<{ action?: unknown; url?: unknown }>)
+        : [];
+      const riskyStep = steps.find(
+        (s) =>
+          (s.action === 'open_tab' || s.action === 'navigate') &&
+          typeof s.url === 'string' &&
+          CHECKOUT_URL_RE.test(s.url)
+      );
+      if (riskyStep && typeof riskyStep.url === 'string') {
+        return {
+          level: 'high',
+          reason: `批量动作序列包含疑似支付或敏感页面：${riskyStep.url}`,
+        };
+      }
+      return { level: 'low', reason: `本地批量执行 ${steps.length} 个确定性动作` };
+    }
 
     case 'open_tabs': {
       const urls = Array.isArray(args.urls) ? args.urls.map((u) => String(u ?? '')) : [];

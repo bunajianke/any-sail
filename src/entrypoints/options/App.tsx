@@ -33,6 +33,10 @@ import {
 import { SAMPLE_MCP_CONFIG_JSON, type McpDiscoveryResult } from '@/core/mcp/client';
 import { buildMcpServerConfigSnippet } from '@/core/remote/client';
 import {
+  normalizeAllowedDomainEntry,
+  normalizeScriptMaxBytes,
+} from '@/core/safety/script-policy';
+import {
   buildSkillExportBundle,
   extractSkillVariables,
   parseAndMergeSkillBundle,
@@ -138,6 +142,8 @@ export default function App() {
   const [showRemotePrompt, setShowRemotePrompt] = useState(false);
   const [pairCodeInput, setPairCodeInput] = useState('');
   const [pairError, setPairError] = useState<string | null>(null);
+  const [scriptDomainsText, setScriptDomainsText] = useState('');
+  const [scriptMaxKbText, setScriptMaxKbText] = useState('64');
   const [runningScheduleId, setRunningScheduleId] = useState<string | null>(null);
   const skillImportInputRef = useRef<HTMLInputElement>(null);
   const [showKey, setShowKey] = useState(false);
@@ -250,6 +256,8 @@ export default function App() {
       setSettings(s);
       setBlockedDomainsText(s.safety.blockedDomains.join('\n'));
       setMaxStepsText(String(s.safety.maxSteps));
+      setScriptDomainsText(s.scriptExecution.allowedDomains.join('\n'));
+      setScriptMaxKbText(String(Math.round(s.scriptExecution.maxResultBytes / 1024)));
     });
     void loadActivityLogs().then(setLogs);
     void chrome.permissions
@@ -436,6 +444,37 @@ export default function App() {
 
   function clampMaxSteps(raw: string, fallback = MAX_STEPS_DEFAULT): number {
     return normalizeMaxSteps(raw, fallback);
+  }
+
+  async function saveScriptExecutionSettings() {
+    const base = settingsRef.current ?? settings;
+    if (!base) return;
+    const domains = Array.from(
+      new Set(
+        scriptDomainsText
+          .split(/[\n,]/)
+          .map(normalizeAllowedDomainEntry)
+          .filter((d): d is string => Boolean(d))
+      )
+    );
+    const kb = Number.parseInt(scriptMaxKbText.trim(), 10);
+    const maxResultBytes = normalizeScriptMaxBytes(
+      Number.isFinite(kb) ? kb * 1024 : base.scriptExecution.maxResultBytes,
+      base.scriptExecution.maxResultBytes
+    );
+    setScriptDomainsText(domains.join('\n'));
+    setScriptMaxKbText(String(Math.round(maxResultBytes / 1024)));
+    await persist(
+      {
+        ...base,
+        scriptExecution: {
+          ...base.scriptExecution,
+          allowedDomains: domains,
+          maxResultBytes,
+        },
+      },
+      '脚本提取白名单已保存'
+    );
   }
 
   async function saveSafetySettings() {
@@ -1540,6 +1579,90 @@ export default function App() {
                 <pre className="overflow-x-auto rounded-2xl bg-[var(--fill-subtle)] p-3 font-mono text-[11px] leading-relaxed text-[var(--text-body)]">
                   {buildMcpServerConfigSnippet()}
                 </pre>
+              </div>
+            </section>
+
+            {/* Section 0.5: Structured Script Extraction Guardrails */}
+            <section className="glass-panel rounded-[22px] p-5 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="flex items-start gap-3 min-w-0 flex-1">
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#30d158]/14 text-[var(--success-text)]">
+                    <Terminal className="h-4.5 w-4.5" />
+                  </div>
+                  <div className="min-w-0 space-y-0.5">
+                    <h2 className="text-[13.5px] font-semibold tracking-[-0.01em] text-[var(--text)]">
+                      页面结构化脚本提取（browser_eval_extract）
+                    </h2>
+                    <p className="text-xs leading-relaxed text-[var(--text-2)]">
+                      允许外部 MCP 或批量动作序列在白名单域名内执行只读结构化提取，返回结果自动对密码、Token、银行卡号脱敏并限制大小。
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void saveScriptExecutionSettings()}
+                  className="rounded-full bg-[#0071e3] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#0062c4] cursor-pointer shrink-0"
+                >
+                  保存白名单
+                </button>
+              </div>
+
+              <label className="flex cursor-pointer items-center justify-between gap-3 rounded-2xl bg-[var(--fill-subtle)] px-4 py-3">
+                <span className="text-xs font-medium text-[var(--text)]">
+                  开启页面结构化脚本提取（默认关闭，仅对下方白名单域名放行）
+                </span>
+                <input
+                  type="checkbox"
+                  checked={settings.scriptExecution.enabled}
+                  onChange={(e) => {
+                    const base = settingsRef.current ?? settings;
+                    void persist(
+                      {
+                        ...base,
+                        scriptExecution: {
+                          ...base.scriptExecution,
+                          enabled: e.target.checked,
+                        },
+                      },
+                      t('saved')
+                    );
+                  }}
+                  className="h-4 w-4 accent-[#0071e3]"
+                />
+              </label>
+
+              <div className="grid gap-3 sm:grid-cols-3">
+                <div className="space-y-1 sm:col-span-2">
+                  <label className="text-[11px] font-medium text-[var(--text-2)]">
+                    允许提取的域名白名单（每行一个，自动包含子域名，黑名单域名始终优先拦截）
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={scriptDomainsText}
+                    onChange={(e) => setScriptDomainsText(e.target.value)}
+                    onBlur={() => void saveScriptExecutionSettings()}
+                    placeholder={'goofish.com\ntaobao.com\njd.com'}
+                    className="w-full rounded-2xl bg-[var(--fill)] px-3 py-2 font-mono text-xs text-[var(--text)] outline-none focus:bg-[var(--input-focus)] focus:ring-2 focus:ring-[#0071e3]/25"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11px] font-medium text-[var(--text-2)]">
+                    单次返回大小上限（KB，4 到 256）
+                  </label>
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    min={4}
+                    max={256}
+                    value={scriptMaxKbText}
+                    onChange={(e) => setScriptMaxKbText(e.target.value)}
+                    onBlur={() => void saveScriptExecutionSettings()}
+                    className="w-full rounded-xl bg-[var(--fill)] px-3 py-2 font-mono text-xs tabular-nums text-[var(--text)] outline-none focus:bg-[var(--input-focus)] focus:ring-2 focus:ring-[#0071e3]/25"
+                  />
+                  <p className="text-[10.5px] text-[var(--text-3)]">
+                    默认 64 KB，超出自动安全截断数组并保留结构提示。
+                  </p>
+                </div>
               </div>
             </section>
 

@@ -1,4 +1,8 @@
 import {
+  runDeterministicBatch,
+  type BatchStep,
+} from '@/core/browser/batch';
+import {
   cdpClickAt,
   cdpInsertText,
   cdpPressKey,
@@ -6,6 +10,10 @@ import {
   detachAllCdp,
   detachCdp,
 } from '@/core/browser/cdp';
+import {
+  executePageExtraction,
+  type ExtractSchema,
+} from '@/core/browser/extractor';
 import {
   captureTabScreenshot,
   computeSameDomainStaggerDelays,
@@ -1271,7 +1279,8 @@ export class AgentRunner {
             safety,
             provider,
             assessment.level,
-            deferSnapshot
+            deferSnapshot,
+            signal
           );
       this.consecutiveToolErrors = 0;
       this.updateStep(stepItem.id, {
@@ -1328,7 +1337,8 @@ export class AgentRunner {
     safety: SafetySettings,
     provider: ProviderProfile,
     _riskLevel: RiskLevel,
-    deferSnapshot = false
+    deferSnapshot = false,
+    signal?: AbortSignal
   ): Promise<{ summary: string; payload: string; screenshot?: string }> {
     const tabId = this.state.activeTabId;
     if (tabId === null) throw new Error('没有可操作的活动标签页');
@@ -2098,6 +2108,75 @@ export class AgentRunner {
         return {
           summary: `已等待 ${ms}ms`,
           payload: JSON.stringify({ ok: true, waited_ms: ms }),
+        };
+      }
+
+      case 'eval_extract': {
+        const latestSettings = this.currentSettings ?? (await loadSettings());
+        const targetTabId =
+          args.tab_id !== undefined && Number.isFinite(Number(args.tab_id))
+            ? Number(args.tab_id)
+            : tabId;
+        const extracted = await executePageExtraction(
+          {
+            tabId: targetTabId,
+            script: typeof args.script === 'string' ? args.script : undefined,
+            schema:
+              args.schema && typeof args.schema === 'object'
+                ? (args.schema as ExtractSchema)
+                : undefined,
+            maxBytes:
+              typeof args.max_bytes === 'number' ? args.max_bytes : undefined,
+            timeoutMs:
+              typeof args.timeout_ms === 'number' ? args.timeout_ms : undefined,
+          },
+          latestSettings
+        );
+        return {
+          summary: `已结构化提取（${extracted.mode}, ${extracted.bytes}B${extracted.truncated ? ', 已截断' : ''}）`,
+          payload: JSON.stringify(extracted, null, 2),
+        };
+      }
+
+      case 'run_batch': {
+        const latestSettings = this.currentSettings ?? (await loadSettings());
+        const steps = Array.isArray(args.steps)
+          ? (args.steps as BatchStep[])
+          : [];
+        const stopOnError = args.stop_on_error !== false;
+        const batchRes = await runDeterministicBatch(
+          steps,
+          {
+            initialTabId: tabId,
+            tabGroupId: this.state.tabGroupId,
+            settings: latestSettings,
+            signal,
+            onActiveTabChanged: (nextTabId, url, title) => {
+              this.state.activeTabId = nextTabId;
+              if (url) this.state.activeTabUrl = url;
+              if (title) this.state.activeTabTitle = title;
+            },
+            onTabGroupChanged: (groupId) => {
+              this.state.tabGroupId = groupId;
+              if (groupId !== null && this.state.activeTabId !== null) {
+                this.groupedTabIds.add(this.state.activeTabId);
+              }
+            },
+            onSnapshotUpdated: (snap) => {
+              this.latestSnapshot = snap;
+              this.state.activeTabUrl = snap.url;
+              this.state.activeTabTitle = snap.title;
+            },
+          },
+          stopOnError
+        );
+        const okCount = batchRes.steps.filter((s) => s.status === 'ok').length;
+        const skippedCount = batchRes.steps.filter((s) => s.status === 'skipped').length;
+        return {
+          summary: batchRes.ok
+            ? `批量序列执行完成（成功 ${okCount} 步${skippedCount > 0 ? `，跳过 ${skippedCount} 步` : ''}，耗时 ${batchRes.totalDurationMs}ms）`
+            : `批量序列在第 ${(batchRes.stoppedAtStep ?? 0) + 1} 步停止：${batchRes.error ?? '执行失败'}`,
+          payload: JSON.stringify(batchRes, null, 2),
         };
       }
 

@@ -99,6 +99,12 @@ export interface ScheduledTask {
   lastSummary?: string;
 }
 
+export interface ScriptExecutionSettings {
+  enabled: boolean;
+  allowedDomains: string[];
+  maxResultBytes: number;
+}
+
 export interface ExtensionSettings {
   providers: ProviderProfile[];
   activeProviderId: string | null;
@@ -110,6 +116,7 @@ export interface ExtensionSettings {
   theme: ThemePreference;
   mcpBridge: McpBridgeSettings;
   remoteControl: RemoteControlSettings;
+  scriptExecution: ScriptExecutionSettings;
   scheduledTasks: ScheduledTask[];
 }
 

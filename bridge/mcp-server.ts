@@ -256,6 +256,117 @@ export const ANYSAIL_MCP_TOOLS: ExposedMcpTool[] = [
     inputSchema: { type: 'object', properties: {} },
   },
   {
+    name: 'browser_run_batch',
+    browserTool: 'run_batch',
+    kind: 'tool',
+    description:
+      'Execute a deterministic sequence of browser actions locally inside Chrome in ONE round-trip (open_tab, navigate, click, type, scroll, wait, get_state, extract) with minimal conditional guards (if_selector_exists, if_text_contains, if_text_not_contains, optional). Stops immediately at the first non-optional error without blind retries and returns per-step status plus finalData / finalState.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        steps: {
+          type: 'array',
+          description: 'Ordered list of 1-30 actions to run locally inside the extension.',
+          items: {
+            type: 'object',
+            properties: {
+              action: {
+                type: 'string',
+                enum: [
+                  'open_tab',
+                  'navigate',
+                  'click',
+                  'type',
+                  'scroll',
+                  'wait',
+                  'get_state',
+                  'extract',
+                ],
+              },
+              label: { type: 'string', description: 'Optional human-readable step name.' },
+              url: { type: 'string', description: 'Target http(s) URL for open_tab / navigate.' },
+              selector: { type: 'string', description: 'CSS selector for click / type / wait.' },
+              element_id: { type: 'integer', description: 'Optional snapshot element_id for click / type / scroll.' },
+              text: { type: 'string', description: 'Text to type (for type), text to match (for click), or text to wait for (for wait).' },
+              clear_first: { type: 'boolean', description: 'Clear input before typing (default true).' },
+              press_enter: { type: 'boolean', description: 'Press Enter after typing.' },
+              direction: { type: 'string', enum: ['down', 'up', 'top', 'bottom'] },
+              amount: { type: 'integer' },
+              ms: { type: 'integer', description: 'Fixed wait milliseconds (100-8000).' },
+              timeout_ms: { type: 'integer', description: 'Wait/load/extract timeout milliseconds.' },
+              full: { type: 'boolean', description: 'For get_state: true for full page state.' },
+              schema: {
+                type: 'object',
+                description: 'For extract: CSP-immune declarative CSS extraction schema ({ root?, limit?, fields }).',
+              },
+              script: {
+                type: 'string',
+                description: 'For extract: custom JS extractor function returning JSON.',
+              },
+              max_bytes: { type: 'integer', description: 'For extract: result byte limit override.' },
+              if_selector_exists: {
+                type: 'string',
+                description: 'Conditional guard: only run this step if this CSS selector is visible; otherwise mark skipped.',
+              },
+              if_text_contains: {
+                type: 'string',
+                description: 'Conditional guard: only run this step if visible page text contains this substring.',
+              },
+              if_text_not_contains: {
+                type: 'string',
+                description: 'Conditional guard: only run this step if visible page text does NOT contain this substring.',
+              },
+              optional: {
+                type: 'boolean',
+                description: 'If true, mark step skipped on failure instead of stopping the batch.',
+              },
+            },
+            required: ['action'],
+          },
+        },
+        stop_on_error: {
+          type: 'boolean',
+          description: 'Stop immediately at the first failing non-optional step (default true).',
+        },
+      },
+      required: ['steps'],
+    },
+  },
+  {
+    name: 'browser_eval_extract',
+    browserTool: 'eval_extract',
+    kind: 'tool',
+    description:
+      'Extract structured JSON directly from the active Chrome tab using either a CSP-immune declarative CSS `schema` (recommended) or a custom JS extractor `script`. Guarded by an opt-in Settings toggle, mandatory domain allowlist, domain blocklist, result byte cap, and automatic sensitive-field redaction.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        schema: {
+          type: 'object',
+          description:
+            'Declarative CSS extraction schema (runs in ISOLATED world, 100% CSP-immune): { root?: string, limit?: number, fields: Record<string, string | { selector?, attr?, exists?, all?, regex?, number? }> }.',
+        },
+        script: {
+          type: 'string',
+          description:
+            'Custom JS extractor function (e.g. "() => ({ title: document.title })") executed in page MAIN world with timeout protection.',
+        },
+        tab_id: {
+          type: 'integer',
+          description: 'Optional target tab_id (defaults to active controlled tab).',
+        },
+        max_bytes: {
+          type: 'integer',
+          description: 'Optional result size cap in bytes (clamped to extension setting limit).',
+        },
+        timeout_ms: {
+          type: 'integer',
+          description: 'Optional execution timeout in ms (500-15000, default 5000).',
+        },
+      },
+    },
+  },
+  {
     name: 'browser_run_task',
     kind: 'run_task',
     description:
@@ -431,7 +542,7 @@ function startStdioMcpServer() {
         result: {
           protocolVersion: '2024-11-05',
           capabilities: { tools: {} },
-          serverInfo: { name: 'anysail-browser-mcp', version: '0.3.0' },
+          serverInfo: { name: 'anysail-browser-mcp', version: '0.4.0' },
         },
       });
       return;

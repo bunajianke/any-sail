@@ -35,6 +35,11 @@ export function getDefaultSettings(): ExtensionSettings {
       apiKey: '',
       allowTaskDelegation: true,
     },
+    scriptExecution: {
+      enabled: false,
+      allowedDomains: [],
+      maxResultBytes: 65536,
+    },
     scheduledTasks: [],
   };
 }
@@ -85,6 +90,19 @@ export async function loadSettings(): Promise<ExtensionSettings> {
       apiKey:
         typeof raw.remoteControl?.apiKey === 'string' ? raw.remoteControl.apiKey : '',
       allowTaskDelegation: raw.remoteControl?.allowTaskDelegation !== false,
+    },
+    scriptExecution: {
+      enabled: Boolean(raw.scriptExecution?.enabled),
+      allowedDomains: Array.isArray(raw.scriptExecution?.allowedDomains)
+        ? raw.scriptExecution.allowedDomains
+            .map((d) => String(d ?? '').trim().toLowerCase())
+            .filter(Boolean)
+        : [],
+      maxResultBytes:
+        typeof raw.scriptExecution?.maxResultBytes === 'number' &&
+        Number.isFinite(raw.scriptExecution.maxResultBytes)
+          ? Math.min(262144, Math.max(4096, Math.round(raw.scriptExecution.maxResultBytes)))
+          : 65536,
     },
     scheduledTasks: Array.isArray(raw.scheduledTasks) ? raw.scheduledTasks : [],
   };
