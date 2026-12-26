@@ -1,6 +1,6 @@
 {
   "name": "any-sail",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "AnySail — BYOK Chrome AI browser agent extension supporting any LLM via API key or local endpoint.",

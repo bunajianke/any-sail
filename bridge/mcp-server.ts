@@ -417,7 +417,7 @@ function startStdioMcpServer() {
         result: {
           protocolVersion: '2024-11-05',
           capabilities: { tools: {} },
-          serverInfo: { name: 'anysail-browser-mcp', version: '0.1.0' },
+          serverInfo: { name: 'anysail-browser-mcp', version: '0.2.0' },
         },
       });
       return;
