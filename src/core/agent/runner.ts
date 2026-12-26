@@ -37,6 +37,7 @@ import {
   summarizeElement,
 } from '@/core/safety/classifier';
 import type { BackgroundEvent } from '@/shared/messages';
+import { MAX_STEPS_DEFAULT, normalizeMaxSteps } from '@/shared/presets';
 import {
   appendActivityLog,
   deleteSessionById,
@@ -78,7 +79,7 @@ function createInitialState(sessionId = uid('sess')): AgentRunState {
     status: 'idle',
     goal: '',
     stepCount: 0,
-    maxSteps: 20,
+    maxSteps: MAX_STEPS_DEFAULT,
     activeTabId: null,
     tabGroupId: null,
     streamingText: undefined,
@@ -348,7 +349,8 @@ export class AgentRunner {
     goal: string,
     explicitProviderId?: string,
     forceNewSession = false,
-    onSettled?: (state: AgentRunState) => void
+    onSettled?: (state: AgentRunState) => void,
+    maxStepsOverride?: number
   ): Promise<void> {
     await this.ensureHydrated();
     const trimmedGoal = goal.trim();
@@ -359,6 +361,16 @@ export class AgentRunner {
     }
 
     const settings = await loadSettings();
+    const effectiveSafety: SafetySettings =
+      typeof maxStepsOverride === 'number' && Number.isFinite(maxStepsOverride)
+        ? {
+            ...settings.safety,
+            maxSteps: normalizeMaxSteps(maxStepsOverride, settings.safety.maxSteps),
+          }
+        : {
+            ...settings.safety,
+            maxSteps: normalizeMaxSteps(settings.safety.maxSteps, MAX_STEPS_DEFAULT),
+          };
     this.currentSettings = settings;
     this.onRunSettled = onSettled ?? null;
     const provider = await getActiveProvider(explicitProviderId);
@@ -389,7 +401,7 @@ export class AgentRunner {
       status: 'running',
       goal: trimmedGoal,
       stepCount: 0,
-      maxSteps: settings.safety.maxSteps,
+      maxSteps: effectiveSafety.maxSteps,
       activeTabId: tab.id!,
       activeTabUrl: tab.url,
       activeTabTitle: tab.title,
@@ -405,7 +417,169 @@ export class AgentRunner {
     this.pushStep({ type: 'user', content: trimmedGoal });
     void this.persistCurrentSession();
 
-    void this.runLoop(provider, settings.safety, settings.systemPromptExtra);
+    void this.runLoop(provider, effectiveSafety, settings.systemPromptExtra);
+  }
+
+  /**
+   * Executes a single atomic browser tool requested by an external AI caller
+   * (via AnySail MCP Server / localhost REST API) with ALL safety guardrails intact:
+   * domain blocklist, local redaction, high-risk Side Panel approval, Esc takeover,
+   * and activity audit logging.
+   */
+  async executeExternalTool(
+    toolName: string,
+    args: Record<string, unknown>,
+    source = 'external-ai'
+  ): Promise<{ summary: string; payload: string; url?: string }> {
+    await this.ensureHydrated();
+    if (this.isBusy()) {
+      throw new Error('AnySail 当前正在执行其他任务，请稍后重试');
+    }
+
+    const settings = await loadSettings();
+    this.currentSettings = settings;
+
+    // Preserve previous controlled tab if it still exists, otherwise use active browser tab
+    let tab: chrome.tabs.Tab | null = null;
+    if (this.state.activeTabId !== null) {
+      tab = await chrome.tabs.get(this.state.activeTabId).catch(() => null);
+    }
+    if (!tab) {
+      tab = await getActiveTab();
+    }
+
+    const runId = uid('ext');
+    this.abortController = new AbortController();
+    const signal = this.abortController.signal;
+
+    this.state = {
+      ...this.state,
+      runId,
+      status: 'running',
+      goal: `[${source}] ${toolName}`,
+      stepCount: 1,
+      maxSteps: 1,
+      activeTabId: tab.id ?? null,
+      activeTabUrl: tab.url,
+      activeTabTitle: tab.title,
+      pendingApproval: null,
+      pendingQuestion: null,
+      error: undefined,
+      updatedAt: Date.now(),
+    };
+    this.emitState();
+
+    const externalProviderStub: ProviderProfile = {
+      id: 'external_ai',
+      name: source,
+      protocol: 'openai-compatible',
+      baseUrl: '',
+      apiKey: '',
+      model: source,
+      supportsVision: false,
+    };
+
+    try {
+      if (
+        settings.safety.useTabGroup &&
+        this.state.activeTabId !== null &&
+        this.state.activeTabUrl &&
+        !isRestrictedBrowserUrl(this.state.activeTabUrl)
+      ) {
+        this.state.tabGroupId = await ensureTabInAgentGroup(
+          this.state.activeTabId,
+          this.state.tabGroupId
+        );
+      }
+
+      if (
+        settings.safety.showPageOverlay &&
+        this.state.activeTabId !== null &&
+        this.state.activeTabUrl &&
+        !isBlockedDomain(this.state.activeTabUrl, settings.safety.blockedDomains)
+      ) {
+        void setPageOverlay(
+          this.state.activeTabId,
+          true,
+          `外部 AI 正在执行 ${toolName}，按 Esc 随时接管`
+        );
+      }
+
+      const { resultText } = await this.executeToolWithSafety(
+        toolName,
+        args,
+        settings.safety,
+        externalProviderStub,
+        signal,
+        false
+      );
+
+      if (signal.aborted) {
+        throw new Error('用户已中止外部 AI 操作');
+      }
+
+      const lastStep = this.state.steps[this.state.steps.length - 1];
+      return {
+        summary: lastStep?.toolResult || `已执行 ${toolName}`,
+        payload: resultText,
+        url: this.state.activeTabUrl,
+      };
+    } finally {
+      this.abortController = null;
+      if (this.state.activeTabId !== null) {
+        void setPageOverlay(this.state.activeTabId, false);
+      }
+      if (this.state.status === 'running') {
+        this.state.status = 'idle';
+        this.emitState();
+      }
+    }
+  }
+
+  /**
+   * Delegates a full multi-step natural-language browser task from an external AI
+   * to AnySail's autonomous runner and resolves with the final structured result.
+   */
+  async runExternalTask(
+    goal: string,
+    maxStepsOverride?: number
+  ): Promise<{
+    ok: boolean;
+    status: AgentRunState['status'];
+    summary: string;
+    url?: string;
+    stepCount: number;
+    error?: string;
+  }> {
+    await this.ensureHydrated();
+    if (this.isBusy()) {
+      throw new Error('AnySail 当前正在执行其他任务，请稍后重试');
+    }
+    return new Promise((resolve, reject) => {
+      void this.start(
+        goal,
+        undefined,
+        true,
+        (finalState) => {
+          const lastAssistant = [...finalState.steps]
+            .reverse()
+            .find((s) => s.type === 'assistant')?.content;
+          const ok = finalState.status === 'completed';
+          resolve({
+            ok,
+            status: finalState.status,
+            summary:
+              lastAssistant?.trim() ||
+              finalState.error ||
+              `Task finished with status: ${finalState.status}`,
+            url: finalState.activeTabUrl,
+            stepCount: finalState.stepCount,
+            error: ok ? undefined : finalState.error || `Task ${finalState.status}`,
+          });
+        },
+        maxStepsOverride
+      ).catch(reject);
+    });
   }
 
   private async runLoop(
@@ -513,7 +687,10 @@ export class AgentRunner {
         imageDataUrl: initialImage,
       });
 
-      while (this.state.stepCount < safety.maxSteps) {
+      const formatStepProgress = (step: number, max: number) =>
+        max > 0 ? `第 ${step}/${max} 步` : `第 ${step} 步`;
+
+      while (safety.maxSteps === 0 || this.state.stepCount < safety.maxSteps) {
         if (!this.abortController || signal?.aborted) return;
 
         this.state.stepCount += 1;
@@ -525,7 +702,7 @@ export class AgentRunner {
           void setPageOverlay(
             this.state.activeTabId,
             true,
-            `AnySail 正在思考（第 ${this.state.stepCount}/${safety.maxSteps} 步），按 Esc 接管`
+            `AnySail 正在思考（${formatStepProgress(this.state.stepCount, safety.maxSteps)}），按 Esc 接管`
           );
         }
 
@@ -1009,10 +1186,14 @@ export class AgentRunner {
       this.state.activeTabTitle = tab.title;
       if (safety.showPageOverlay) {
         // Non-blocking overlay update so IPC never stalls DOM extraction
+        const stepLabel =
+          safety.maxSteps > 0
+            ? `第 ${this.state.stepCount}/${safety.maxSteps} 步`
+            : `第 ${this.state.stepCount} 步`;
         void setPageOverlay(
           tabId,
           true,
-          `AnySail 正在执行（第 ${this.state.stepCount}/${safety.maxSteps} 步），按 Esc 接管`
+          `AnySail 正在执行（${stepLabel}），按 Esc 接管`
         );
       }
       const snap = await getPageSnapshot(tabId, safety.highlightElements);

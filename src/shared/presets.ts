@@ -244,10 +244,33 @@ export const DEFAULT_BLOCKED_DOMAINS: string[] = [
   'chromewebstore.google.com',
 ];
 
+export const MAX_STEPS_MIN = 5;
+export const MAX_STEPS_MAX = 500;
+export const MAX_STEPS_DEFAULT = 50;
+export const MAX_STEPS_PRESETS = [30, 50, 100, 200, 0] as const;
+
+/**
+ * Normalizes a max-steps setting.
+ * `0` (or any non-positive integer) means unlimited steps.
+ * Positive values are clamped to [MAX_STEPS_MIN, MAX_STEPS_MAX].
+ */
+export function normalizeMaxSteps(
+  raw: number | string,
+  fallback = MAX_STEPS_DEFAULT
+): number {
+  const parsed =
+    typeof raw === 'number'
+      ? Math.round(raw)
+      : Number.parseInt(raw.trim(), 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  if (parsed <= 0) return 0;
+  return Math.min(MAX_STEPS_MAX, Math.max(MAX_STEPS_MIN, parsed));
+}
+
 export const DEFAULT_SAFETY_SETTINGS: SafetySettings = {
   approvalMode: 'high-only',
   blockedDomains: DEFAULT_BLOCKED_DOMAINS,
-  maxSteps: 20,
+  maxSteps: MAX_STEPS_DEFAULT,
   showPageOverlay: true,
   highlightElements: true,
   useTabGroup: true,

@@ -164,6 +164,14 @@ export interface TranslationDictionary {
   mcpEnableLabel: string;
   mcpReloadBtn: string;
   mcpNoToolsYet: string;
+  remoteControlTitle: string;
+  remoteControlDesc: string;
+  remoteEnableLabel: string;
+  remoteAllowDelegateLabel: string;
+  remoteConnectedBadge: string;
+  remoteDisconnectedBadge: string;
+  remoteBusyBanner: string;
+  remoteReconnectBtn: string;
 
   // Safety Tab
   approvalPolicyTitle: string;
@@ -187,6 +195,9 @@ export interface TranslationDictionary {
   toggleScreenshotTitle: string;
   toggleScreenshotDesc: string;
   maxStepsLabel: string;
+  maxStepsUnlimited: string;
+  maxStepsHint: string;
+  continueRunning: string;
   blockedDomainsLabel: string;
   extraPromptLabel: string;
   extraPromptPlaceholder: string;

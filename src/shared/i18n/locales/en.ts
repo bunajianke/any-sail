@@ -145,6 +145,15 @@ export const EN_MESSAGES: TranslationDictionary = {
   mcpEnableLabel: 'Enable Local MCP Tools in Agent Runs',
   mcpReloadBtn: 'Reload MCP',
   mcpNoToolsYet: 'No connected MCP tools yet. Add servers to ~/.anysail/mcp.json and click Reload.',
+  remoteControlTitle: 'External AI Takeover (AnySail MCP Server)',
+  remoteControlDesc:
+    'Expose your real Chrome browser as an MCP Server so external AIs (Codex, Claude Code, Cursor, Antigravity) can inspect and operate tabs directly with full redaction, approvals, and Esc takeover.',
+  remoteEnableLabel: 'Allow external AI agents to control Chrome via local bridge',
+  remoteAllowDelegateLabel: 'Allow delegating full multi-step goals (browser_run_task)',
+  remoteConnectedBadge: 'Standby Connected',
+  remoteDisconnectedBadge: 'Disconnected',
+  remoteBusyBanner: 'External AI Controlling',
+  remoteReconnectBtn: 'Reconnect',
 
   approvalPolicyTitle: 'Action approval policy',
   approvalPolicyDesc:
@@ -169,6 +178,9 @@ export const EN_MESSAGES: TranslationDictionary = {
   toggleScreenshotTitle: 'Viewport screenshot assist',
   toggleScreenshotDesc: 'Attach viewport screenshots when using a Vision model',
   maxStepsLabel: 'Max steps per run',
+  maxStepsUnlimited: 'Unlimited',
+  maxStepsHint: 'Supports 5 to 500 steps. Enter 0 or choose Unlimited for no limit (press Esc anytime to take over).',
+  continueRunning: 'Continue',
   blockedDomainsLabel: 'Blocked domains (one per line)',
   extraPromptLabel: 'Personal instructions (optional)',
   extraPromptPlaceholder: 'Example: Always reply concisely and list prices with tax included.',

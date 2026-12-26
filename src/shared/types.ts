@@ -50,6 +50,21 @@ export interface McpBridgeSettings {
   apiKey: string;
 }
 
+export interface RemoteControlSettings {
+  enabled: boolean;
+  baseUrl: string;
+  apiKey: string;
+  allowTaskDelegation: boolean;
+}
+
+export interface RemoteControlStatus {
+  enabled: boolean;
+  connected: boolean;
+  busy: boolean;
+  activeCommand?: string;
+  lastError?: string;
+}
+
 export interface McpServerSummary {
   name: string;
   status: 'connected' | 'error' | 'disabled';
@@ -94,6 +109,7 @@ export interface ExtensionSettings {
   customLanguagePacks: CustomLanguagePack[];
   theme: ThemePreference;
   mcpBridge: McpBridgeSettings;
+  remoteControl: RemoteControlSettings;
   scheduledTasks: ScheduledTask[];
 }
 

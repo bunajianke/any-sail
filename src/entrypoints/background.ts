@@ -3,6 +3,7 @@ import { AgentRunner } from '@/core/agent/runner';
 import { generateSkillFromTurn } from '@/core/agent/skill-generator';
 import { listProviderModels, testProviderConnection } from '@/core/llm';
 import { fetchBridgeMcpTools, reloadBridgeMcp } from '@/core/mcp/client';
+import { RemoteControlClient } from '@/core/remote/client';
 import { parseAlarmTaskId, syncScheduledAlarms } from '@/core/workflows/scheduler';
 import type {
   BackgroundRequest,
@@ -18,6 +19,7 @@ import {
 
 export default defineBackground(() => {
   const runner = new AgentRunner();
+  const remoteClient = new RemoteControlClient(runner);
 
   async function enableSidePanelOnActionClick() {
     try {
@@ -32,19 +34,23 @@ export default defineBackground(() => {
   void enableSidePanelOnActionClick();
   void runner.ensureHydrated();
   void loadSettings().then((s) => syncScheduledAlarms(s.scheduledTasks));
+  void remoteClient.syncFromSettings();
 
   chrome.runtime.onInstalled.addListener(() => {
     void enableSidePanelOnActionClick();
     void loadSettings().then((s) => syncScheduledAlarms(s.scheduledTasks));
+    void remoteClient.syncFromSettings();
   });
   chrome.runtime.onStartup.addListener(() => {
     void enableSidePanelOnActionClick();
     void loadSettings().then((s) => syncScheduledAlarms(s.scheduledTasks));
+    void remoteClient.syncFromSettings();
   });
 
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area === 'local' && changes.anysail_settings_v1) {
       void loadSettings().then((s) => syncScheduledAlarms(s.scheduledTasks));
+      void remoteClient.syncFromSettings();
     }
   });
 
@@ -282,6 +288,17 @@ export default defineBackground(() => {
               const settings = await loadSettings();
               const result = await reloadBridgeMcp(settings);
               sendResponse(result);
+              return;
+            }
+
+            case 'REMOTE_GET_STATUS': {
+              sendResponse({ ok: true, status: remoteClient.getStatus() });
+              return;
+            }
+
+            case 'REMOTE_RECONNECT': {
+              await remoteClient.syncFromSettings();
+              sendResponse({ ok: true, status: remoteClient.getStatus() });
               return;
             }
 

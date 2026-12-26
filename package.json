@@ -9,6 +9,7 @@
     "build": "wxt build",
     "zip": "wxt zip",
     "bridge": "tsx bridge/server.ts",
+    "mcp": "tsx bridge/mcp-server.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",

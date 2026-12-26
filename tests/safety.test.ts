@@ -7,6 +7,7 @@ import {
   requiresApproval,
 } from '@/core/safety/classifier';
 import { isSensitiveFieldMeta, redactSensitiveText } from '@/core/safety/redact';
+import { MAX_STEPS_DEFAULT, normalizeMaxSteps } from '@/shared/presets';
 
 describe('Safety redaction', () => {
   it('detects password, OTP, and credit card inputs', () => {
@@ -132,5 +133,16 @@ describe('Risk classification and domain blocking', () => {
     expect(shouldAutoCaptureVision(richSnap, 0)).toBe(false);
     expect(shouldAutoCaptureVision(richSnap, 1)).toBe(true);
     expect(shouldAutoCaptureVision(sparseCanvasSnap, 0)).toBe(true);
+  });
+
+  it('normalizes maxSteps with 0 as unlimited and finite range 5-500', () => {
+    expect(MAX_STEPS_DEFAULT).toBe(50);
+    expect(normalizeMaxSteps(0)).toBe(0);
+    expect(normalizeMaxSteps('0')).toBe(0);
+    expect(normalizeMaxSteps(-3)).toBe(0);
+    expect(normalizeMaxSteps(2)).toBe(5);
+    expect(normalizeMaxSteps(120)).toBe(120);
+    expect(normalizeMaxSteps(999)).toBe(500);
+    expect(normalizeMaxSteps('abc', 80)).toBe(80);
   });
 });

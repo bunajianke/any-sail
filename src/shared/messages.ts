@@ -4,6 +4,7 @@ import type {
   AgentStepItem,
   PageSnapshot,
   ProviderProfile,
+  RemoteControlStatus,
   SessionSummary,
 } from './types';
 
@@ -34,6 +35,8 @@ export type BackgroundRequest =
   | { type: 'PROVIDER_LIST_MODELS'; provider: ProviderProfile }
   | { type: 'MCP_LIST_TOOLS' }
   | { type: 'MCP_RELOAD' }
+  | { type: 'REMOTE_GET_STATUS' }
+  | { type: 'REMOTE_RECONNECT' }
   | { type: 'SCHEDULE_SYNC' }
   | { type: 'SCHEDULE_RUN_NOW'; taskId: string }
   | { type: 'ACTIVITY_GET_LOGS' }
@@ -42,7 +45,8 @@ export type BackgroundRequest =
 export type BackgroundEvent =
   | { type: 'AGENT_STATE_UPDATE'; state: AgentRunState }
   | { type: 'ACTIVITY_LOGS_UPDATE'; logs: ActivityLogEntry[] }
-  | { type: 'SESSIONS_UPDATE'; sessions: SessionSummary[] };
+  | { type: 'SESSIONS_UPDATE'; sessions: SessionSummary[] }
+  | { type: 'REMOTE_STATUS_UPDATE'; status: RemoteControlStatus };
 
 export type ContentScriptAction =
   | { type: 'CS_PING' }

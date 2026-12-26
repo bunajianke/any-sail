@@ -18,6 +18,7 @@ import {
   Play,
   PlugZap,
   Plus,
+  Radio,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
@@ -30,6 +31,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { SAMPLE_MCP_CONFIG_JSON, type McpDiscoveryResult } from '@/core/mcp/client';
+import { buildMcpServerConfigSnippet } from '@/core/remote/client';
 import {
   buildSkillExportBundle,
   extractSkillVariables,
@@ -47,7 +49,15 @@ import {
   type LocalePreference,
 } from '@/shared/i18n';
 import type { BackgroundRequest } from '@/shared/messages';
-import { DEFAULT_SKILLS, PROVIDER_PRESETS, type ProviderPreset } from '@/shared/presets';
+import {
+  DEFAULT_SKILLS,
+  MAX_STEPS_DEFAULT,
+  MAX_STEPS_MAX,
+  MAX_STEPS_PRESETS,
+  normalizeMaxSteps,
+  PROVIDER_PRESETS,
+  type ProviderPreset,
+} from '@/shared/presets';
 import {
   clearActivityLogs,
   loadActivityLogs,
@@ -61,6 +71,7 @@ import type {
   ExtensionSettings,
   ProviderProfile,
   ProviderProtocol,
+  RemoteControlStatus,
   ScheduledTask,
   TaskSkill,
   ThemePreference,
@@ -118,13 +129,15 @@ export default function App() {
   const [mcpDiscovery, setMcpDiscovery] = useState<McpDiscoveryResult | null>(null);
   const [mcpLoading, setMcpLoading] = useState(false);
   const [mcpSampleCopied, setMcpSampleCopied] = useState(false);
+  const [remoteStatus, setRemoteStatus] = useState<RemoteControlStatus | null>(null);
+  const [remoteSnippetCopied, setRemoteSnippetCopied] = useState(false);
   const [runningScheduleId, setRunningScheduleId] = useState<string | null>(null);
   const skillImportInputRef = useRef<HTMLInputElement>(null);
   const [showKey, setShowKey] = useState(false);
   const [testResults, setTestResults] = useState<Record<string, TestResult>>({});
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [blockedDomainsText, setBlockedDomainsText] = useState('');
-  const [maxStepsText, setMaxStepsText] = useState('20');
+  const [maxStepsText, setMaxStepsText] = useState(String(MAX_STEPS_DEFAULT));
   const [cdpGranted, setCdpGranted] = useState(false);
   const [scrolled, setScrolled] = useState(false);
   const [aiTargetLang, setAiTargetLang] = useState('');
@@ -189,13 +202,26 @@ export default function App() {
         });
       }
     };
+    const onBgEvent = (msg: { type?: string; status?: RemoteControlStatus }) => {
+      if (msg?.type === 'REMOTE_STATUS_UPDATE' && msg.status) {
+        setRemoteStatus(msg.status);
+      }
+    };
+    void chrome.runtime
+      .sendMessage({ type: 'REMOTE_GET_STATUS' } satisfies BackgroundRequest)
+      .then((res: { ok?: boolean; status?: RemoteControlStatus }) => {
+        if (res?.ok && res.status) setRemoteStatus(res.status);
+      })
+      .catch(() => {});
     window.addEventListener('scroll', onScroll, { passive: true });
     window.addEventListener('hashchange', onHashChange);
     chrome.storage.onChanged.addListener(onStorageChange);
+    chrome.runtime.onMessage.addListener(onBgEvent);
     return () => {
       window.removeEventListener('scroll', onScroll);
       window.removeEventListener('hashchange', onHashChange);
       chrome.storage.onChanged.removeListener(onStorageChange);
+      chrome.runtime.onMessage.removeListener(onBgEvent);
     };
   }, []);
 
@@ -331,10 +357,8 @@ export default function App() {
     });
   }
 
-  function clampMaxSteps(raw: string, fallback = 20): number {
-    const parsed = Number.parseInt(raw.trim(), 10);
-    if (Number.isNaN(parsed)) return fallback;
-    return Math.min(50, Math.max(5, parsed));
+  function clampMaxSteps(raw: string, fallback = MAX_STEPS_DEFAULT): number {
+    return normalizeMaxSteps(raw, fallback);
   }
 
   async function saveSafetySettings() {
@@ -511,6 +535,29 @@ export default function App() {
       setMcpSampleCopied(true);
       flashSaved('已复制示例配置');
       setTimeout(() => setMcpSampleCopied(false), 2000);
+    } catch {
+      // Ignore
+    }
+  }
+
+  async function handleCopyRemoteMcpSnippet() {
+    try {
+      await navigator.clipboard.writeText(buildMcpServerConfigSnippet());
+      setRemoteSnippetCopied(true);
+      flashSaved('已复制 MCP Server 配置');
+      setTimeout(() => setRemoteSnippetCopied(false), 2000);
+    } catch {
+      // Ignore
+    }
+  }
+
+  async function handleRemoteReconnect() {
+    try {
+      const res = (await chrome.runtime.sendMessage({
+        type: 'REMOTE_RECONNECT',
+      } satisfies BackgroundRequest)) as { ok?: boolean; status?: RemoteControlStatus };
+      if (res?.status) setRemoteStatus(res.status);
+      flashSaved('已发起重连');
     } catch {
       // Ignore
     }
@@ -1102,6 +1149,147 @@ export default function App() {
 
         {tab === 'workflows' && (
           <div className="space-y-8">
+            {/* Section 0: External AI Takeover (AnySail as Browser MCP Server) */}
+            <section className="glass-panel rounded-[22px] p-5 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="flex items-start gap-3 min-w-0 flex-1">
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#0071e3]/14 text-[var(--accent)]">
+                    <Radio className="h-4.5 w-4.5" />
+                  </div>
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-[13.5px] font-semibold tracking-[-0.01em] text-[var(--text)]">
+                        {t('remoteControlTitle')}
+                      </h2>
+                      {settings.remoteControl.enabled && (
+                        <span
+                          className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[10.5px] font-medium ${
+                            remoteStatus?.busy
+                              ? 'bg-[#5e5ce6]/16 text-[var(--indigo)]'
+                              : remoteStatus?.connected
+                                ? 'bg-[#30d158]/15 text-[var(--success-text)]'
+                                : 'bg-[#ff9f0a]/15 text-[var(--warning-text)]'
+                          }`}
+                        >
+                          <span
+                            className={`h-1.5 w-1.5 rounded-full ${
+                              remoteStatus?.busy
+                                ? 'bg-[#5e5ce6] animate-pulse'
+                                : remoteStatus?.connected
+                                  ? 'bg-[#30d158]'
+                                  : 'bg-[#ff9f0a]'
+                            }`}
+                          />
+                          <span>
+                            {remoteStatus?.busy
+                              ? `${t('remoteBusyBanner')}${remoteStatus.activeCommand ? ` (${remoteStatus.activeCommand})` : ''}`
+                              : remoteStatus?.connected
+                                ? t('remoteConnectedBadge')
+                                : t('remoteDisconnectedBadge')}
+                          </span>
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs leading-relaxed text-[var(--text-2)]">
+                      {t('remoteControlDesc')}
+                    </p>
+                  </div>
+                </div>
+                {settings.remoteControl.enabled && (
+                  <button
+                    type="button"
+                    onClick={() => void handleRemoteReconnect()}
+                    className="glass-pill inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium text-[var(--text)] hover:bg-[var(--surface-hover-strong)] cursor-pointer shrink-0"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5 text-[var(--accent)]" />
+                    <span>{t('remoteReconnectBtn')}</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="space-y-2">
+                <label className="flex cursor-pointer items-center justify-between gap-3 rounded-2xl bg-[var(--fill-subtle)] px-4 py-3">
+                  <span className="text-xs font-medium text-[var(--text)]">
+                    {t('remoteEnableLabel')}
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={settings.remoteControl.enabled}
+                    onChange={(e) =>
+                      void persist(
+                        {
+                          ...settings,
+                          remoteControl: {
+                            ...settings.remoteControl,
+                            enabled: e.target.checked,
+                          },
+                        },
+                        t('saved')
+                      )
+                    }
+                    className="h-4 w-4 accent-[#0071e3]"
+                  />
+                </label>
+
+                <label className="flex cursor-pointer items-center justify-between gap-3 rounded-2xl bg-[var(--fill-subtle)] px-4 py-2.5">
+                  <span className="text-xs text-[var(--text-body)]">
+                    {t('remoteAllowDelegateLabel')}
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={settings.remoteControl.allowTaskDelegation}
+                    onChange={(e) =>
+                      void persist(
+                        {
+                          ...settings,
+                          remoteControl: {
+                            ...settings.remoteControl,
+                            allowTaskDelegation: e.target.checked,
+                          },
+                        },
+                        t('saved')
+                      )
+                    }
+                    className="h-4 w-4 accent-[#0071e3]"
+                  />
+                </label>
+              </div>
+
+              {remoteStatus?.lastError && settings.remoteControl.enabled && (
+                <div className="rounded-2xl bg-[#ff9f0a]/12 px-3.5 py-2 text-xs text-[var(--warning-text)]">
+                  {remoteStatus.lastError}
+                </div>
+              )}
+
+              <div className="space-y-1.5 pt-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-medium text-[var(--text-2)]">
+                    接入 Codex / Claude Code / Cursor / Antigravity 的 MCP Server 配置
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyRemoteMcpSnippet()}
+                    className="inline-flex items-center gap-1 rounded-full bg-[var(--fill)] px-2.5 py-1 text-[10.5px] font-medium text-[var(--text-body)] hover:bg-[var(--fill-hover)] cursor-pointer"
+                  >
+                    {remoteSnippetCopied ? (
+                      <>
+                        <Check className="h-3 w-3 text-[#30d158]" />
+                        <span>{t('copied')}</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3 w-3" />
+                        <span>{t('copy')}</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+                <pre className="overflow-x-auto rounded-2xl bg-[var(--fill-subtle)] p-3 font-mono text-[11px] leading-relaxed text-[var(--text-body)]">
+                  {buildMcpServerConfigSnippet()}
+                </pre>
+              </div>
+            </section>
+
             {/* Section 1: Scheduled Monitors (chrome.alarms) */}
             <section className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2 px-1">
@@ -1575,45 +1763,81 @@ export default function App() {
             {/* Limits, Blocklist & System Prompt */}
             <section className="glass-panel rounded-[22px] p-5 space-y-5">
               <div className="grid gap-4 sm:grid-cols-2">
-                <div className="space-y-1.5">
+                <div className="space-y-2">
                   <label className="block text-xs font-semibold text-[var(--text)]">
                     {t('maxStepsLabel')}
                   </label>
-                  <input
-                    type="number"
-                    inputMode="numeric"
-                    min={5}
-                    max={50}
-                    value={maxStepsText}
-                    onChange={(e) => {
-                      const raw = e.target.value;
-                      setMaxStepsText(raw);
-                      const parsed = Number.parseInt(raw.trim(), 10);
-                      if (!Number.isNaN(parsed) && parsed >= 5 && parsed <= 50) {
-                        setSettings({
-                          ...settings,
-                          safety: {
-                            ...settings.safety,
-                            maxSteps: parsed,
-                          },
-                        });
-                      }
-                    }}
-                    onBlur={() => {
-                      const clamped = clampMaxSteps(maxStepsText, settings.safety.maxSteps);
-                      setMaxStepsText(String(clamped));
-                      if (clamped !== settings.safety.maxSteps) {
-                        setSettings({
-                          ...settings,
-                          safety: {
-                            ...settings.safety,
-                            maxSteps: clamped,
-                          },
-                        });
-                      }
-                    }}
-                    className="w-28 rounded-xl bg-[var(--fill)] px-3 py-2 text-xs tabular-nums text-[var(--text)] outline-none focus:bg-[var(--input-focus)] focus:ring-2 focus:ring-[#0071e3]/25"
-                  />
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="number"
+                      inputMode="numeric"
+                      min={0}
+                      max={MAX_STEPS_MAX}
+                      value={maxStepsText}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setMaxStepsText(raw);
+                        const parsed = Number.parseInt(raw.trim(), 10);
+                        if (
+                          !Number.isNaN(parsed) &&
+                          (parsed === 0 || (parsed >= 5 && parsed <= MAX_STEPS_MAX))
+                        ) {
+                          setSettings({
+                            ...settings,
+                            safety: {
+                              ...settings.safety,
+                              maxSteps: parsed,
+                            },
+                          });
+                        }
+                      }}
+                      onBlur={() => {
+                        const clamped = clampMaxSteps(maxStepsText, settings.safety.maxSteps);
+                        setMaxStepsText(String(clamped));
+                        if (clamped !== settings.safety.maxSteps) {
+                          setSettings({
+                            ...settings,
+                            safety: {
+                              ...settings.safety,
+                              maxSteps: clamped,
+                            },
+                          });
+                        }
+                      }}
+                      className="w-24 rounded-xl bg-[var(--fill)] px-3 py-2 text-xs tabular-nums text-[var(--text)] outline-none focus:bg-[var(--input-focus)] focus:ring-2 focus:ring-[#0071e3]/25"
+                    />
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {MAX_STEPS_PRESETS.map((preset) => {
+                        const active = settings.safety.maxSteps === preset;
+                        return (
+                          <button
+                            key={preset}
+                            type="button"
+                            onClick={() => {
+                              setMaxStepsText(String(preset));
+                              setSettings({
+                                ...settings,
+                                safety: {
+                                  ...settings.safety,
+                                  maxSteps: preset,
+                                },
+                              });
+                            }}
+                            className={`rounded-full px-2.5 py-1 text-[11px] font-medium tabular-nums transition-colors cursor-pointer ${
+                              active
+                                ? 'bg-[#0071e3] text-white'
+                                : 'bg-[var(--fill)] text-[var(--text-2)] hover:bg-[var(--surface-hover-strong)] hover:text-[var(--text)]'
+                            }`}
+                          >
+                            {preset === 0 ? t('maxStepsUnlimited') : preset}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                  <p className="text-[11px] text-[var(--text-3)]">
+                    {t('maxStepsHint')}
+                  </p>
                 </div>
 
                 <div className="space-y-1.5">

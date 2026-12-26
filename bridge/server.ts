@@ -18,6 +18,7 @@ import {
   resolveBackendAndModel,
   type ChatCompletionRequest,
 } from './protocol';
+import { extensionRemoteHub, type RemoteCommandResult } from './remote-hub';
 
 const HOST = '127.0.0.1';
 const PORT = Number(process.env.ANYSAIL_BRIDGE_PORT || 4319);
@@ -119,11 +120,13 @@ async function startServer() {
   }));
 
   process.on('SIGINT', () => {
+    extensionRemoteHub.shutdown();
     bridgeMcpManager.shutdown();
     shutdownBridgeDaemons();
     process.exit(0);
   });
   process.on('SIGTERM', () => {
+    extensionRemoteHub.shutdown();
     bridgeMcpManager.shutdown();
     shutdownBridgeDaemons();
     process.exit(0);
@@ -148,7 +151,12 @@ async function startServer() {
         checkCliAvailable('codex'),
         checkCliAvailable('gemini'),
       ]);
-      sendJson(res, 200, { ok: true, codex, gemini }, origin);
+      sendJson(
+        res,
+        200,
+        { ok: true, codex, gemini, remoteExtension: extensionRemoteHub.getStatus() },
+        origin
+      );
       return;
     }
 
@@ -222,6 +230,123 @@ async function startServer() {
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         sendJson(res, 500, { ok: false, error: { message } }, origin);
+      }
+      return;
+    }
+
+    // --- External AI Reverse-Control Channel (AnySail as Browser MCP Server) ---
+
+    if (req.method === 'GET' && url.pathname === '/v1/remote/status') {
+      sendJson(res, 200, { ok: true, ...extensionRemoteHub.getStatus() }, origin);
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/v1/remote/events') {
+      const sseHeaders: Record<string, string> = {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+      };
+      if (origin && isAllowedOrigin(origin)) {
+        sseHeaders['Access-Control-Allow-Origin'] = origin;
+      }
+      res.writeHead(200, sseHeaders);
+      const extId = url.searchParams.get('extensionId') ?? undefined;
+      const version = url.searchParams.get('version') ?? undefined;
+      console.log(
+        `[AnySail Remote] Chrome extension connected (${extId ?? 'unknown'})`
+      );
+      extensionRemoteHub.attachExtensionStream(res, {
+        extensionId: extId,
+        version,
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/v1/remote/result') {
+      try {
+        const body = await readJsonBody<RemoteCommandResult>(req);
+        const matched = extensionRemoteHub.resolveResult(body);
+        sendJson(res, 200, { ok: matched }, origin);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        sendJson(res, 400, { ok: false, error: { message } }, origin);
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/v1/remote/tool') {
+      const controller = new AbortController();
+      req.on('close', () => {
+        if (!res.writableEnded) controller.abort();
+      });
+      try {
+        const body = await readJsonBody<{
+          toolName?: string;
+          args?: Record<string, unknown>;
+          source?: string;
+        }>(req);
+        if (!body.toolName) {
+          sendJson(res, 400, { ok: false, error: { message: 'Missing toolName' } }, origin);
+          return;
+        }
+        const started = Date.now();
+        const result = await extensionRemoteHub.sendCommand(
+          {
+            kind: 'tool',
+            toolName: body.toolName,
+            args: body.args ?? {},
+            source: body.source ?? 'external-api',
+          },
+          120_000,
+          controller.signal
+        );
+        console.log(
+          `[AnySail Remote] tool ${body.toolName} done in ${Date.now() - started}ms (ok=${result.ok})`
+        );
+        sendJson(res, result.ok ? 200 : 400, result, origin);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        sendJson(res, 503, { ok: false, error: { message } }, origin);
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/v1/remote/run') {
+      const controller = new AbortController();
+      req.on('close', () => {
+        if (!res.writableEnded) controller.abort();
+      });
+      try {
+        const body = await readJsonBody<{
+          goal?: string;
+          maxSteps?: number;
+          source?: string;
+        }>(req);
+        if (!body.goal || !body.goal.trim()) {
+          sendJson(res, 400, { ok: false, error: { message: 'Missing goal' } }, origin);
+          return;
+        }
+        const started = Date.now();
+        const result = await extensionRemoteHub.sendCommand(
+          {
+            kind: 'run_task',
+            goal: body.goal.trim(),
+            maxSteps: body.maxSteps,
+            source: body.source ?? 'external-api',
+          },
+          240_000,
+          controller.signal
+        );
+        console.log(
+          `[AnySail Remote] run_task done in ${Date.now() - started}ms (ok=${result.ok})`
+        );
+        sendJson(res, result.ok ? 200 : 400, result, origin);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        sendJson(res, 503, { ok: false, error: { message } }, origin);
       }
       return;
     }

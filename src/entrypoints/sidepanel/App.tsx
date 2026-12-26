@@ -53,6 +53,7 @@ import type {
   AgentStepItem,
   ExtensionSettings,
   ReasoningEffortLevel,
+  RemoteControlStatus,
   RiskLevel,
   SessionSummary,
   TaskSkill,
@@ -318,6 +319,7 @@ type PanelView = 'chat' | 'sessions' | 'logs';
 export default function App() {
   const [settings, setSettings] = useState<ExtensionSettings | null>(null);
   const [runState, setRunState] = useState<AgentRunState | null>(null);
+  const [remoteStatus, setRemoteStatus] = useState<RemoteControlStatus | null>(null);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [logs, setLogs] = useState<ActivityLogEntry[]>([]);
   const [view, setView] = useState<PanelView>('chat');
@@ -365,15 +367,17 @@ export default function App() {
       const s = await loadSettings();
       setSettings(s);
 
-      const [stateRes, sessRes, logRes] = await Promise.all([
+      const [stateRes, sessRes, logRes, remoteRes] = await Promise.all([
         sendBg<{ ok: boolean; state?: AgentRunState }>({ type: 'AGENT_GET_STATE' }).catch(() => null),
         sendBg<{ ok: boolean; sessions?: SessionSummary[] }>({ type: 'SESSION_LIST' }).catch(() => null),
         sendBg<{ ok: boolean; logs?: ActivityLogEntry[] }>({ type: 'ACTIVITY_GET_LOGS' }).catch(() => null),
+        sendBg<{ ok: boolean; status?: RemoteControlStatus }>({ type: 'REMOTE_GET_STATUS' }).catch(() => null),
       ]);
 
       if (stateRes?.ok && stateRes.state) setRunState(stateRes.state);
       if (sessRes?.ok && sessRes.sessions) setSessions(sessRes.sessions);
       if (logRes?.ok && logRes.logs) setLogs(logRes.logs);
+      if (remoteRes?.ok && remoteRes.status) setRemoteStatus(remoteRes.status);
     };
     void init();
 
@@ -385,6 +389,8 @@ export default function App() {
         setLogs(msg.logs);
       } else if (msg.type === 'SESSIONS_UPDATE') {
         setSessions(msg.sessions);
+      } else if (msg.type === 'REMOTE_STATUS_UPDATE') {
+        setRemoteStatus(msg.status);
       }
     };
 
@@ -760,7 +766,9 @@ export default function App() {
     if (res.ok) setLogs([]);
   }
 
-  async function openOptions(targetTab?: 'providers' | 'skills' | 'safety' | 'language' | 'logs') {
+  async function openOptions(
+    targetTab?: 'providers' | 'skills' | 'workflows' | 'safety' | 'language' | 'logs'
+  ) {
     const baseUrl = chrome.runtime.getURL('options.html');
     const targetUrl = targetTab ? `${baseUrl}#${targetTab}` : baseUrl;
     try {
@@ -892,7 +900,31 @@ export default function App() {
           </div>
         </div>
 
-        {/* Floating Live Status Pill — only visible while active */}
+        {/* Floating Live Status Pill — only visible while active or external AI controlling */}
+        {view === 'chat' && !isActive && remoteStatus?.enabled && remoteStatus.connected && (
+          <div className="mt-2 flex items-center justify-between gap-2 rounded-full bg-[var(--surface)] px-3 py-1 text-[10.5px] backdrop-blur-md shadow-[0_1px_6px_rgba(0,0,0,0.04)]">
+            <div className="flex items-center gap-2 min-w-0">
+              <span
+                className={`h-2 w-2 rounded-full shrink-0 ${
+                  remoteStatus.busy ? 'bg-[#5e5ce6] animate-pulse' : 'bg-[#30d158]'
+                }`}
+              />
+              <span className="truncate font-medium text-[var(--text-2)]">
+                {remoteStatus.busy
+                  ? `${t('remoteBusyBanner')}${remoteStatus.activeCommand ? ` (${remoteStatus.activeCommand})` : ''}`
+                  : `MCP Server ${t('remoteConnectedBadge')}`}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void openOptions('workflows')}
+              className="text-[10px] font-medium text-[var(--accent)] hover:underline shrink-0 cursor-pointer"
+            >
+              {t('manage')}
+            </button>
+          </div>
+        )}
+
         {view === 'chat' && isActive && runState && (
           <div className="mt-2 flex items-center justify-between gap-2 rounded-full bg-[var(--surface)] px-3 py-1 text-[11px] backdrop-blur-md shadow-[0_1px_6px_rgba(0,0,0,0.04)]">
             <div className="flex items-center gap-2 min-w-0">
@@ -903,7 +935,9 @@ export default function App() {
                 {runState.status === 'waiting_user' && t('statusWaitingUser')}
               </span>
               <span className="text-[var(--text-3)] tabular-nums shrink-0">
-                {runState.stepCount}/{runState.maxSteps}
+                {runState.maxSteps > 0
+                  ? `${runState.stepCount}/${runState.maxSteps}`
+                  : `${runState.stepCount} / ∞`}
               </span>
               {settings?.safety.useCdpMode && (
                 <span className="rounded-full bg-[#5e5ce6]/10 px-1.5 py-0.5 text-[9.5px] font-semibold text-[var(--indigo)] shrink-0">
@@ -1288,9 +1322,37 @@ export default function App() {
                     ) : (
                       <div
                         key={notice.id}
-                        className="py-1 text-center text-[11px] text-[var(--text-3)] break-words [overflow-wrap:anywhere]"
+                        className="py-1 text-center text-[11px] text-[var(--text-3)] break-words [overflow-wrap:anywhere] space-y-2"
                       >
-                        {notice.content}
+                        <div>{notice.content}</div>
+                        {!isActive &&
+                          activeProvider &&
+                          turn.id === turns[turns.length - 1]?.id &&
+                          notice.content.includes('最大执行步数') && (
+                            <div className="flex items-center justify-center gap-2">
+                              <button
+                                type="button"
+                                disabled={submitting}
+                                onClick={() =>
+                                  void handleSubmit(
+                                    '请接着当前进度继续完成剩余任务。',
+                                    false
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 rounded-full bg-[#0071e3] px-3 py-1 text-[11px] font-medium text-white hover:bg-[#0062c4] disabled:opacity-50 transition-colors cursor-pointer"
+                              >
+                                <ArrowUp className="h-3 w-3" />
+                                {t('continueRunning')}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void openOptions('safety')}
+                                className="rounded-full bg-[var(--fill)] px-3 py-1 text-[11px] font-medium text-[var(--text-2)] hover:bg-[var(--surface-hover-strong)] hover:text-[var(--text)] transition-colors cursor-pointer"
+                              >
+                                {t('settings')}
+                              </button>
+                            </div>
+                          )}
                       </div>
                     )
                   )}

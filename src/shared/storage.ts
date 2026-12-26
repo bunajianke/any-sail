@@ -29,6 +29,12 @@ export function getDefaultSettings(): ExtensionSettings {
       baseUrl: 'http://127.0.0.1:4319/v1',
       apiKey: '',
     },
+    remoteControl: {
+      enabled: false,
+      baseUrl: 'http://127.0.0.1:4319/v1',
+      apiKey: '',
+      allowTaskDelegation: true,
+    },
     scheduledTasks: [],
   };
 }
@@ -69,6 +75,16 @@ export async function loadSettings(): Promise<ExtensionSettings> {
           ? raw.mcpBridge.baseUrl.trim()
           : 'http://127.0.0.1:4319/v1',
       apiKey: typeof raw.mcpBridge?.apiKey === 'string' ? raw.mcpBridge.apiKey : '',
+    },
+    remoteControl: {
+      enabled: Boolean(raw.remoteControl?.enabled),
+      baseUrl:
+        typeof raw.remoteControl?.baseUrl === 'string' && raw.remoteControl.baseUrl.trim()
+          ? raw.remoteControl.baseUrl.trim()
+          : 'http://127.0.0.1:4319/v1',
+      apiKey:
+        typeof raw.remoteControl?.apiKey === 'string' ? raw.remoteControl.apiKey : '',
+      allowTaskDelegation: raw.remoteControl?.allowTaskDelegation !== false,
     },
     scheduledTasks: Array.isArray(raw.scheduledTasks) ? raw.scheduledTasks : [],
   };
