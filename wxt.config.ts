@@ -13,7 +13,7 @@ export default defineConfig({
     name: '__MSG_extName__',
     short_name: 'AnySail',
     description: '__MSG_extDescription__',
-    version: '0.2.0',
+    version: '0.3.0',
     permissions: [
       'sidePanel',
       'tabs',

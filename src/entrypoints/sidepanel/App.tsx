@@ -609,6 +609,30 @@ export default function App() {
     }
   }
 
+  async function handleResume(hint?: string) {
+    if (submitting || isActive) return;
+    setLocalError(null);
+    setShowSkillsPopover(false);
+    setView('chat');
+    setSubmitting(true);
+    try {
+      const res = await sendBg<{ ok: boolean; error?: string; state?: AgentRunState }>({
+        type: 'AGENT_RESUME',
+        providerId: activeProvider?.id,
+        ...(hint?.trim() ? { hint: hint.trim() } : {}),
+      });
+      if (!res.ok) {
+        setLocalError(res.error ?? '无法继续执行任务');
+      } else if (res.state) {
+        setRunState(res.state);
+      }
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
   async function handleRunSkill(skill: TaskSkill) {
     setShowSkillsPopover(false);
     const slots = extractSkillVariables(skill.prompt);
@@ -1327,30 +1351,28 @@ export default function App() {
                         <div>{notice.content}</div>
                         {!isActive &&
                           activeProvider &&
+                          runState?.status === 'stopped' &&
                           turn.id === turns[turns.length - 1]?.id &&
-                          notice.content.includes('最大执行步数') && (
+                          notice.id === turn.notices[turn.notices.length - 1]?.id && (
                             <div className="flex items-center justify-center gap-2">
                               <button
                                 type="button"
                                 disabled={submitting}
-                                onClick={() =>
-                                  void handleSubmit(
-                                    '请接着当前进度继续完成剩余任务。',
-                                    false
-                                  )
-                                }
+                                onClick={() => void handleResume()}
                                 className="inline-flex items-center gap-1 rounded-full bg-[#0071e3] px-3 py-1 text-[11px] font-medium text-white hover:bg-[#0062c4] disabled:opacity-50 transition-colors cursor-pointer"
                               >
                                 <ArrowUp className="h-3 w-3" />
                                 {t('continueRunning')}
                               </button>
-                              <button
-                                type="button"
-                                onClick={() => void openOptions('safety')}
-                                className="rounded-full bg-[var(--fill)] px-3 py-1 text-[11px] font-medium text-[var(--text-2)] hover:bg-[var(--surface-hover-strong)] hover:text-[var(--text)] transition-colors cursor-pointer"
-                              >
-                                {t('settings')}
-                              </button>
+                              {notice.content.includes('最大执行步数') && (
+                                <button
+                                  type="button"
+                                  onClick={() => void openOptions('safety')}
+                                  className="rounded-full bg-[var(--fill)] px-3 py-1 text-[11px] font-medium text-[var(--text-2)] hover:bg-[var(--surface-hover-strong)] hover:text-[var(--text)] transition-colors cursor-pointer"
+                                >
+                                  {t('settings')}
+                                </button>
+                              )}
                             </div>
                           )}
                       </div>

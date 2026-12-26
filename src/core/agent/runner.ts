@@ -2,14 +2,15 @@ import {
   cdpClickAt,
   cdpInsertText,
   cdpPressKey,
+  cdpScrollWheel,
   detachAllCdp,
   detachCdp,
 } from '@/core/browser/cdp';
 import {
   captureTabScreenshot,
   computeSameDomainStaggerDelays,
-  ensureTabInAgentGroup,
   ensureTabsInAgentGroup,
+  executeSubframeElementAction,
   getActiveTab,
   getPageSnapshot,
   sendContentAction,
@@ -66,6 +67,11 @@ import type {
   ToolDefinition,
 } from '@/shared/types';
 import { compactConversationMessages } from './compactor';
+import {
+  buildSnapshotFingerprint,
+  RunConvergenceGuard,
+  sanitizeInterruptedMessages,
+} from './guard';
 import { buildSystemPrompt } from './prompt';
 
 function uid(prefix: string): string {
@@ -104,7 +110,11 @@ export class AgentRunner {
   private abortController: AbortController | null = null;
   private latestSnapshot: PageSnapshot | null = null;
   private consecutiveToolErrors = 0;
+  private convergenceGuard = new RunConvergenceGuard();
+  private enforceRunGuards = false;
   private closingTabIds = new Set<number>();
+  private groupingTabIds = new Set<number>();
+  private groupedTabIds = new Set<number>();
   private activeMcpTools = new Map<string, McpToolInfo>();
   private currentSettings: ExtensionSettings | null = null;
   private onRunSettled: ((state: AgentRunState) => void) | null = null;
@@ -291,6 +301,10 @@ export class AgentRunner {
     }
     void detachAllCdp();
     if (this.isBusy()) {
+      this.conversationMessages = sanitizeInterruptedMessages(
+        this.conversationMessages,
+        reason
+      );
       this.state.status = 'stopped';
       this.state.streamingText = undefined;
       this.state.pendingApproval = null;
@@ -333,14 +347,36 @@ export class AgentRunner {
     return true;
   }
 
+  private async groupTabsSafely(
+    tabIds: number[],
+    safety: SafetySettings
+  ): Promise<void> {
+    if (!safety.useTabGroup || tabIds.length === 0) return;
+    for (const id of tabIds) this.groupingTabIds.add(id);
+    try {
+      const groupId = await ensureTabsInAgentGroup(tabIds, this.state.tabGroupId);
+      if (groupId !== null) {
+        this.state.tabGroupId = groupId;
+        for (const id of tabIds) this.groupedTabIds.add(id);
+        this.emitState();
+      }
+    } finally {
+      setTimeout(() => {
+        for (const id of tabIds) this.groupingTabIds.delete(id);
+      }, 800);
+    }
+  }
+
   handleTabGroupChanged(tabId: number, newGroupId: number) {
     if (!this.isBusy()) return;
-    if (this.closingTabIds.has(tabId)) return;
+    if (this.closingTabIds.has(tabId) || this.groupingTabIds.has(tabId)) return;
+    if (!this.groupedTabIds.has(tabId)) return;
     if (
       this.state.activeTabId === tabId &&
       this.state.tabGroupId !== null &&
       newGroupId !== this.state.tabGroupId
     ) {
+      this.groupedTabIds.delete(tabId);
       this.stop('标签页已移出 AnySail 分组，已自动释放控制权');
     }
   }
@@ -383,6 +419,7 @@ export class AgentRunner {
     this.abortController = new AbortController();
     this.latestSnapshot = null;
     this.consecutiveToolErrors = 0;
+    this.convergenceGuard.reset();
     this.activeMcpTools.clear();
 
     if (forceNewSession) {
@@ -390,9 +427,16 @@ export class AgentRunner {
       this.sessionCreatedAt = Date.now();
       this.sessionTitle = trimmedGoal.slice(0, 36);
       this.state = createInitialState();
-    } else if (this.state.steps.length === 0) {
-      this.sessionCreatedAt = Date.now();
-      this.sessionTitle = trimmedGoal.slice(0, 36);
+    } else {
+      // Repair any interrupted tool_calls from a previously paused run so follow-up
+      // messages seamlessly preserve context without causing API 400 errors.
+      this.conversationMessages = sanitizeInterruptedMessages(
+        this.conversationMessages
+      );
+      if (this.state.steps.length === 0) {
+        this.sessionCreatedAt = Date.now();
+        this.sessionTitle = trimmedGoal.slice(0, 36);
+      }
     }
 
     this.state = {
@@ -418,6 +462,83 @@ export class AgentRunner {
     void this.persistCurrentSession();
 
     void this.runLoop(provider, effectiveSafety, settings.systemPromptExtra);
+  }
+
+  /**
+   * Resumes a paused/stopped task in-place without starting a new turn or
+   * discarding prior conversation context or the original goal.
+   */
+  async resume(explicitProviderId?: string, extraHint?: string): Promise<void> {
+    await this.ensureHydrated();
+    if (this.isBusy()) {
+      throw new Error('任务当前正在运行中');
+    }
+    if (!this.state.goal.trim() && this.conversationMessages.length === 0) {
+      throw new Error('当前没有可继续执行的已暂停任务');
+    }
+
+    const settings = await loadSettings();
+    const effectiveSafety: SafetySettings = {
+      ...settings.safety,
+      maxSteps: normalizeMaxSteps(settings.safety.maxSteps, MAX_STEPS_DEFAULT),
+    };
+    this.currentSettings = settings;
+    this.onRunSettled = null;
+    const provider = await getActiveProvider(explicitProviderId);
+    if (!provider) {
+      throw new Error('尚未配置 AI 模型，请先点击右上角「设置」添加 API Key 或本地模型。');
+    }
+
+    // Prefer the tab the paused task was operating on if it is still open
+    let tab: chrome.tabs.Tab | null = null;
+    if (this.state.activeTabId !== null) {
+      tab = await chrome.tabs.get(this.state.activeTabId).catch(() => null);
+    }
+    if (!tab || tab.id === undefined) {
+      tab = await getActiveTab();
+    }
+
+    this.conversationMessages = sanitizeInterruptedMessages(
+      this.conversationMessages
+    );
+    const runId = uid('run');
+    this.abortController = new AbortController();
+    this.latestSnapshot = null;
+    this.consecutiveToolErrors = 0;
+    this.convergenceGuard.reset();
+    this.activeMcpTools.clear();
+
+    this.state = {
+      ...this.state,
+      runId,
+      status: 'running',
+      stepCount: 0,
+      maxSteps: effectiveSafety.maxSteps,
+      activeTabId: tab.id!,
+      activeTabUrl: tab.url,
+      activeTabTitle: tab.title,
+      providerName: provider.name,
+      model: provider.model,
+      streamingText: undefined,
+      pendingApproval: null,
+      pendingQuestion: null,
+      error: undefined,
+      updatedAt: Date.now(),
+    };
+
+    const trimmedHint = extraHint?.trim();
+    this.pushStep({
+      type: 'system',
+      content: trimmedHint
+        ? `已恢复任务继续执行（补充说明：${trimmedHint}）`
+        : '已从暂停处恢复任务，继续执行…',
+    });
+    void this.persistCurrentSession();
+
+    void this.runLoop(provider, effectiveSafety, settings.systemPromptExtra, {
+      isResume: true,
+      resumeHint: trimmedHint,
+    });
   }
 
   /**
@@ -480,18 +601,8 @@ export class AgentRunner {
     };
 
     try {
-      if (
-        settings.safety.useTabGroup &&
-        this.state.activeTabId !== null &&
-        this.state.activeTabUrl &&
-        !isRestrictedBrowserUrl(this.state.activeTabUrl)
-      ) {
-        this.state.tabGroupId = await ensureTabInAgentGroup(
-          this.state.activeTabId,
-          this.state.tabGroupId
-        );
-      }
-
+      // Do NOT eagerly group the user's current active tab here —
+      // tabs are grouped lazily only when AnySail actually opens or interacts with them.
       if (
         settings.safety.showPageOverlay &&
         this.state.activeTabId !== null &&
@@ -585,10 +696,12 @@ export class AgentRunner {
   private async runLoop(
     provider: ProviderProfile,
     safety: SafetySettings,
-    systemPromptExtra: string
+    systemPromptExtra: string,
+    resumeOptions?: { isResume?: boolean; resumeHint?: string }
   ) {
     const signal = this.abortController?.signal;
     const systemPrompt = buildSystemPrompt(systemPromptExtra);
+    this.enforceRunGuards = true;
 
     // Keep Chrome MV3 Service Worker alive during long LLM/bridge requests (>30s)
     const keepAliveTimer = setInterval(() => {
@@ -623,22 +736,18 @@ export class AgentRunner {
     }
 
     try {
-      // Group active tab if enabled and not restricted
-      if (
-        safety.useTabGroup &&
-        this.state.activeTabId !== null &&
-        this.state.activeTabUrl &&
-        !isRestrictedBrowserUrl(this.state.activeTabUrl)
-      ) {
-        this.state.tabGroupId = await ensureTabInAgentGroup(
-          this.state.activeTabId,
-          this.state.tabGroupId
-        );
-        this.emitState();
-      }
+      // Only add tabs to the AnySail group lazily when AnySail opens new tabs
+      // or actively interacts with the current tab — never hijack an unrelated
+      // starting tab when a task immediately opens its own tabs.
 
-      // Initial context snapshot for this turn
-      let initialContext = `User Goal: ${this.state.goal}\n`;
+      // Initial context snapshot for this turn (or seamless resume continuation)
+      let initialContext = resumeOptions?.isResume
+        ? `Resume the paused task directly from your previous progress without starting over.\nOriginal Goal: ${this.state.goal}\n${
+            resumeOptions.resumeHint
+              ? `Additional User Guidance: ${resumeOptions.resumeHint}\n`
+              : ''
+          }Note: The user may have just completed a manual step (such as scanning a QR code or logging in) while paused. Inspect the latest state below and continue from where you left off.\n`
+        : `User Goal: ${this.state.goal}\n`;
       let initialImage: string | undefined;
 
       if (
@@ -656,7 +765,8 @@ export class AgentRunner {
         try {
           const snap = await getPageSnapshot(
             this.state.activeTabId,
-            safety.highlightElements
+            safety.highlightElements,
+            safety.blockedDomains
           );
           this.latestSnapshot = snap;
           this.state.activeTabUrl = snap.url;
@@ -842,22 +952,39 @@ export class AgentRunner {
                   (tc.name === 'type_text' || tc.name === 'select_option')))
           );
 
-          const { resultText, screenshot } = await this.executeToolWithSafety(
-            tc.name,
-            tc.arguments,
-            safety,
-            provider,
-            signal,
-            deferSnapshot
-          );
+          const beforeFp = buildSnapshotFingerprint(this.latestSnapshot);
+          const { resultText, screenshot, failed, errorDetail } =
+            await this.executeToolWithSafety(
+              tc.name,
+              tc.arguments,
+              safety,
+              provider,
+              signal,
+              deferSnapshot
+            );
 
           if (signal?.aborted) return;
+
+          const afterFp = buildSnapshotFingerprint(this.latestSnapshot);
+          const convergence = failed
+            ? this.convergenceGuard.recordFailure(tc.name, errorDetail ?? resultText)
+            : this.convergenceGuard.recordSuccess(
+                tc.name,
+                JSON.stringify(tc.arguments ?? {}),
+                beforeFp,
+                afterFp
+              );
+
+          const finalToolText =
+            convergence.shouldWarnStrategySwitch && convergence.message
+              ? `${resultText}\n\n[CONVERGENCE_WARNING] ${convergence.message}`
+              : resultText;
 
           messages.push({
             role: 'tool',
             toolCallId: tc.id,
             toolName: tc.name,
-            content: resultText,
+            content: finalToolText,
           });
 
           if (screenshot && provider.supportsVision) {
@@ -866,6 +993,30 @@ export class AgentRunner {
               content: 'Updated viewport screenshot after the previous action.',
               imageDataUrl: screenshot,
             });
+          }
+
+          if (convergence.shouldStop) {
+            this.conversationMessages = sanitizeInterruptedMessages(
+              this.conversationMessages,
+              convergence.message ?? '同类操作连续失败，已自动暂停'
+            );
+            this.state.status = 'stopped';
+            this.state.streamingText = undefined;
+            this.pushStep({
+              type: 'system',
+              content:
+                convergence.message ??
+                '同类操作连续失败两次，已自动暂停以避免死循环。',
+            });
+            await this.cleanupRunResources();
+            await this.persistCurrentSession();
+            await this.logActivity({
+              action: 'convergence_stopped',
+              detail: convergence.message ?? `同类操作 ${tc.name} 连续失败收敛停止`,
+              url: this.state.activeTabUrl,
+              outcome: 'stopped',
+            });
+            return;
           }
         }
       }
@@ -905,6 +1056,7 @@ export class AgentRunner {
         outcome: 'error',
       });
     } finally {
+      this.enforceRunGuards = false;
       clearInterval(keepAliveTimer);
       const cb = this.onRunSettled;
       this.onRunSettled = null;
@@ -936,7 +1088,12 @@ export class AgentRunner {
     provider: ProviderProfile,
     signal?: AbortSignal,
     deferSnapshot = false
-  ): Promise<{ resultText: string; screenshot?: string }> {
+  ): Promise<{
+    resultText: string;
+    screenshot?: string;
+    failed?: boolean;
+    errorDetail?: string;
+  }> {
     const startMs = Date.now();
     const elementId =
       typeof args.element_id === 'number' ? args.element_id : Number(args.element_id);
@@ -1159,6 +1316,8 @@ export class AgentRunner {
       return {
         resultText: JSON.stringify({ ok: false, error: errorMsg }),
         screenshot: recoveryScreenshot,
+        failed: true,
+        errorDetail: errorMsg,
       };
     }
   }
@@ -1174,7 +1333,9 @@ export class AgentRunner {
     const tabId = this.state.activeTabId;
     if (tabId === null) throw new Error('没有可操作的活动标签页');
 
-    const refreshSnapshotIfAllowed = async (): Promise<{
+    const refreshSnapshotIfAllowed = async (
+      full = false
+    ): Promise<{
       snapshotText?: string;
       screenshot?: string;
     }> => {
@@ -1196,7 +1357,11 @@ export class AgentRunner {
           `AnySail 正在执行（${stepLabel}），按 Esc 接管`
         );
       }
-      const snap = await getPageSnapshot(tabId, safety.highlightElements);
+      const snap = await getPageSnapshot(
+        tabId,
+        safety.highlightElements,
+        safety.blockedDomains
+      );
       this.latestSnapshot = snap;
       let screenshot: string | undefined;
       if (
@@ -1206,7 +1371,7 @@ export class AgentRunner {
       ) {
         screenshot = await captureTabScreenshot(tab.windowId);
       }
-      return { snapshotText: formatSnapshotForLLM(snap), screenshot };
+      return { snapshotText: formatSnapshotForLLM(snap, { full }), screenshot };
     };
 
     const safeRefresh = (): Promise<{
@@ -1214,12 +1379,34 @@ export class AgentRunner {
       screenshot?: string;
     }> => (deferSnapshot ? Promise.resolve({}) : refreshSnapshotIfAllowed().catch(() => ({})));
 
+    // Lazily group the active tab ONLY when AnySail actually interacts with or navigates it
+    const activeInteractionTools = new Set([
+      'click_element',
+      'click_at',
+      'type_text',
+      'select_option',
+      'scroll_page',
+      'press_key',
+      'go_back',
+    ]);
+    if (
+      safety.useTabGroup &&
+      activeInteractionTools.has(toolName) &&
+      (!this.state.activeTabUrl || !isRestrictedBrowserUrl(this.state.activeTabUrl))
+    ) {
+      await this.groupTabsSafely([tabId], safety);
+    }
+
     switch (toolName) {
       case 'get_page_state': {
-        const { snapshotText, screenshot } = await refreshSnapshotIfAllowed();
+        const full = Boolean(args.full);
+        const { snapshotText, screenshot } = await refreshSnapshotIfAllowed(full);
         if (!snapshotText) throw new Error('无法读取当前页面状态');
+        const iframeCount = this.latestSnapshot?.iframes?.length ?? 0;
         return {
-          summary: `已读取页面（${this.latestSnapshot?.elements.length ?? 0} 个可交互元素）`,
+          summary: `已读取页面（${this.latestSnapshot?.elements.length ?? 0} 个元素${
+            iframeCount > 0 ? `，含 ${iframeCount} 个跨源 iframe` : ''
+          }${full ? '，全量模式' : ''}）`,
           payload: snapshotText,
           screenshot,
         };
@@ -1227,28 +1414,52 @@ export class AgentRunner {
 
       case 'click_element': {
         const elementId = Number(args.element_id);
+        const targetEl = this.latestSnapshot?.elements.find((e) => e.id === elementId);
         let usedCdp = false;
         let actionMessage = `已点击元素 [${elementId}]`;
 
-        if (safety.useCdpMode) {
-          const prep = await sendContentAction(tabId, {
-            type: 'CS_PREPARE_ELEMENT',
-            elementId,
-            focus: true,
-          });
-          if (!prep.ok) throw new Error(prep.error);
-          if (prep.point) {
-            usedCdp = await cdpClickAt(tabId, prep.point.x, prep.point.y);
-            if (usedCdp) {
-              actionMessage = `已通过原生 CDP 点击元素 [${elementId}] (${prep.point.x}, ${prep.point.y})`;
+        if (
+          targetEl?.frameId &&
+          targetEl.frameId !== 0 &&
+          targetEl.frameLocalId !== undefined
+        ) {
+          const subRes = await executeSubframeElementAction(
+            tabId,
+            targetEl.frameId,
+            targetEl.frameLocalId,
+            { kind: 'click' }
+          );
+          if (!subRes.ok) throw new Error(subRes.error ?? '点击跨源 iframe 元素失败');
+          actionMessage = `已点击跨源 iframe（${targetEl.frameOrigin ?? targetEl.frameId}）中的元素 [${elementId}]`;
+        } else {
+          if (safety.useCdpMode) {
+            const prep = await sendContentAction(tabId, {
+              type: 'CS_PREPARE_ELEMENT',
+              elementId,
+              focus: true,
+            });
+            if (!prep.ok) throw new Error(prep.error);
+            if (prep.point) {
+              await sendContentAction(tabId, {
+                type: 'CS_CURSOR_MOVE',
+                x: prep.point.x,
+                y: prep.point.y,
+                effect: 'click',
+                label: '点击',
+                suppressInterruptMs: 900,
+              }).catch(() => {});
+              usedCdp = await cdpClickAt(tabId, prep.point.x, prep.point.y);
+              if (usedCdp) {
+                actionMessage = `已通过原生 CDP 点击元素 [${elementId}] (${prep.point.x}, ${prep.point.y})`;
+              }
             }
           }
-        }
 
-        if (!usedCdp) {
-          const res = await sendContentAction(tabId, { type: 'CS_CLICK', elementId });
-          if (!res.ok) throw new Error(res.error);
-          actionMessage = res.message ?? actionMessage;
+          if (!usedCdp) {
+            const res = await sendContentAction(tabId, { type: 'CS_CLICK', elementId });
+            if (!res.ok) throw new Error(res.error);
+            actionMessage = res.message ?? actionMessage;
+          }
         }
 
         await waitForActionSettle(tabId, this.state.activeTabUrl, 6000, 90);
@@ -1268,6 +1479,14 @@ export class AgentRunner {
         if (!Number.isFinite(x) || !Number.isFinite(y)) {
           throw new Error('click_at 需要有效的数字坐标 (x, y)');
         }
+        await sendContentAction(tabId, {
+          type: 'CS_CURSOR_MOVE',
+          x,
+          y,
+          effect: 'click',
+          label: '点击',
+          suppressInterruptMs: 900,
+        }).catch(() => {});
         const ok = await cdpClickAt(tabId, x, y);
         if (!ok) {
           throw new Error(
@@ -1289,35 +1508,59 @@ export class AgentRunner {
         const text = String(args.text ?? '');
         const clearFirst = args.clear_first !== false;
         const pressEnter = Boolean(args.press_enter);
+        const targetEl = this.latestSnapshot?.elements.find((e) => e.id === elementId);
         let usedCdp = false;
         let actionMessage = `已向元素 [${elementId}] 输入内容${pressEnter ? '并回车' : ''}`;
 
-        if (safety.useCdpMode) {
-          const prep = await sendContentAction(tabId, {
-            type: 'CS_PREPARE_ELEMENT',
-            elementId,
-            focus: true,
-            clearValue: clearFirst,
-          });
-          if (!prep.ok) throw new Error(prep.error);
-          if (prep.point) {
-            await cdpClickAt(tabId, prep.point.x, prep.point.y);
-            usedCdp = await cdpInsertText(tabId, text, pressEnter);
-            if (usedCdp) {
-              actionMessage = `已通过原生 CDP 向元素 [${elementId}] 输入内容${pressEnter ? '并回车' : ''}`;
+        if (
+          targetEl?.frameId &&
+          targetEl.frameId !== 0 &&
+          targetEl.frameLocalId !== undefined
+        ) {
+          const subRes = await executeSubframeElementAction(
+            tabId,
+            targetEl.frameId,
+            targetEl.frameLocalId,
+            { kind: 'type', text, clearFirst, pressEnter }
+          );
+          if (!subRes.ok) throw new Error(subRes.error ?? '向跨源 iframe 输入失败');
+          actionMessage = `已向跨源 iframe（${targetEl.frameOrigin ?? targetEl.frameId}）中的元素 [${elementId}] 输入内容`;
+        } else {
+          if (safety.useCdpMode) {
+            const prep = await sendContentAction(tabId, {
+              type: 'CS_PREPARE_ELEMENT',
+              elementId,
+              focus: true,
+              clearValue: clearFirst,
+            });
+            if (!prep.ok) throw new Error(prep.error);
+            if (prep.point) {
+              await sendContentAction(tabId, {
+                type: 'CS_CURSOR_MOVE',
+                x: prep.point.x,
+                y: prep.point.y,
+                effect: 'type',
+                label: '输入',
+                suppressInterruptMs: 900,
+              }).catch(() => {});
+              await cdpClickAt(tabId, prep.point.x, prep.point.y);
+              usedCdp = await cdpInsertText(tabId, text, pressEnter);
+              if (usedCdp) {
+                actionMessage = `已通过原生 CDP 向元素 [${elementId}] 输入内容${pressEnter ? '并回车' : ''}`;
+              }
             }
           }
-        }
 
-        if (!usedCdp) {
-          const res = await sendContentAction(tabId, {
-            type: 'CS_TYPE',
-            elementId,
-            text,
-            clearFirst,
-            pressEnter,
-          });
-          if (!res.ok) throw new Error(res.error);
+          if (!usedCdp) {
+            const res = await sendContentAction(tabId, {
+              type: 'CS_TYPE',
+              elementId,
+              text,
+              clearFirst,
+              pressEnter,
+            });
+            if (!res.ok) throw new Error(res.error);
+          }
         }
 
         if (pressEnter) {
@@ -1336,6 +1579,24 @@ export class AgentRunner {
       case 'select_option': {
         const elementId = Number(args.element_id);
         const value = String(args.value ?? '');
+        const targetEl = this.latestSnapshot?.elements.find((e) => e.id === elementId);
+        if (
+          targetEl?.frameId &&
+          targetEl.frameId !== 0 &&
+          targetEl.frameLocalId !== undefined
+        ) {
+          const subRes = await executeSubframeElementAction(
+            tabId,
+            targetEl.frameId,
+            targetEl.frameLocalId,
+            { kind: 'select', value }
+          );
+          if (!subRes.ok) throw new Error(subRes.error ?? '跨源 iframe 选择失败');
+          return {
+            summary: subRes.message ?? `已在跨源 iframe 中选择 ${value}`,
+            payload: JSON.stringify(subRes),
+          };
+        }
         const res = await sendContentAction(tabId, {
           type: 'CS_SELECT',
           elementId,
@@ -1351,18 +1612,61 @@ export class AgentRunner {
       case 'scroll_page': {
         const direction = (args.direction as 'up' | 'down' | 'top' | 'bottom') ?? 'down';
         const amount = typeof args.amount === 'number' ? args.amount : undefined;
-        const res = await sendContentAction(tabId, {
-          type: 'CS_SCROLL',
-          direction,
-          amount,
-        });
-        if (!res.ok) throw new Error(res.error);
+        const elementId =
+          args.element_id !== undefined && Number.isFinite(Number(args.element_id))
+            ? Number(args.element_id)
+            : undefined;
+        let usedCdpWheel = false;
+        let scrollMessage = `已滚动页面 (${direction})`;
+
+        if (safety.useCdpMode && (direction === 'up' || direction === 'down')) {
+          const prep = await sendContentAction(tabId, {
+            type: 'CS_PREPARE_SCROLL',
+            direction,
+            elementId,
+          });
+          if (prep.ok && prep.point) {
+            const delta = amount ?? Math.round((this.latestSnapshot?.viewportHeight ?? 760) * 0.78);
+            const deltaY = direction === 'up' ? -delta : delta;
+            await sendContentAction(tabId, {
+              type: 'CS_CURSOR_MOVE',
+              x: prep.point.x,
+              y: prep.point.y,
+              effect: direction === 'up' ? 'scroll_up' : 'scroll_down',
+              label: direction === 'up' ? '↑ 向上滚动' : '↓ 向下滚动',
+              suppressInterruptMs: 700,
+            }).catch(() => {});
+            usedCdpWheel = await cdpScrollWheel(
+              tabId,
+              prep.point.x,
+              prep.point.y,
+              0,
+              deltaY
+            );
+            if (usedCdpWheel) {
+              await new Promise((r) => setTimeout(r, 150));
+              scrollMessage = `已通过原生滚轮滚动${prep.targetLabel ? `「${prep.targetLabel}」` : '页面'} (${direction}, ${Math.abs(delta)}px)`;
+            }
+          }
+        }
+
+        if (!usedCdpWheel) {
+          const res = await sendContentAction(tabId, {
+            type: 'CS_SCROLL',
+            direction,
+            amount,
+            elementId,
+          });
+          if (!res.ok) throw new Error(res.error);
+          scrollMessage = res.message ?? scrollMessage;
+        }
+
         const { snapshotText, screenshot } = await safeRefresh();
         return {
-          summary: res.message ?? `已滚动页面 (${direction})`,
+          summary: scrollMessage,
           payload: snapshotText
-            ? `${res.message}\n\nUpdated Page State:\n${snapshotText}`
-            : JSON.stringify(res),
+            ? `${scrollMessage}\n\nUpdated Page State:\n${snapshotText}`
+            : JSON.stringify({ ok: true, message: scrollMessage }),
           screenshot,
         };
       }
@@ -1392,9 +1696,7 @@ export class AgentRunner {
         await chrome.tabs.update(tabId, { url });
         await waitForTabLoad(tabId, 10_000);
         await new Promise((r) => setTimeout(r, 80));
-        if (safety.useTabGroup) {
-          this.state.tabGroupId = await ensureTabInAgentGroup(tabId, this.state.tabGroupId);
-        }
+        await this.groupTabsSafely([tabId], safety);
         const { snapshotText, screenshot } = await refreshSnapshotIfAllowed();
         return {
           summary: `已跳转至 ${url}`,
@@ -1420,21 +1722,27 @@ export class AgentRunner {
         if (!/^https?:\/\//i.test(url)) {
           throw new Error('URL 必须以 http:// 或 https:// 开头');
         }
+        if (this.enforceRunGuards) {
+          const check = this.convergenceGuard.checkCanOpenTabs([url]);
+          if (!check.ok) throw new Error(check.error);
+        }
         void setPageOverlay(tabId, false);
         void detachCdp(tabId);
         const newTab = await chrome.tabs.create({ url, active: true });
         if (newTab.id === undefined) throw new Error('创建新标签页失败');
+        if (this.enforceRunGuards) {
+          this.convergenceGuard.recordTabsOpened([url]);
+        }
         this.state.activeTabId = newTab.id;
         this.state.activeTabUrl = url;
-        if (safety.useTabGroup) {
-          this.state.tabGroupId = await ensureTabInAgentGroup(
-            newTab.id,
-            this.state.tabGroupId
-          );
-        }
+        await this.groupTabsSafely([newTab.id], safety);
         await waitForTabLoad(newTab.id, 10_000);
         await new Promise((r) => setTimeout(r, 80));
-        const snap = await getPageSnapshot(newTab.id, safety.highlightElements);
+        const snap = await getPageSnapshot(
+          newTab.id,
+          safety.highlightElements,
+          safety.blockedDomains
+        );
         this.latestSnapshot = snap;
         this.state.activeTabUrl = snap.url;
         this.state.activeTabTitle = snap.title;
@@ -1464,6 +1772,10 @@ export class AgentRunner {
             throw new Error(`URL 必须以 http:// 或 https:// 开头：${u}`);
           }
         }
+        if (this.enforceRunGuards) {
+          const check = this.convergenceGuard.checkCanOpenTabs(urls);
+          if (!check.ok) throw new Error(check.error);
+        }
         const readAll = args.read_all !== false;
 
         void setPageOverlay(tabId, false);
@@ -1487,19 +1799,19 @@ export class AgentRunner {
         if (createdIds.length === 0) {
           throw new Error('批量创建新标签页失败');
         }
+        if (this.enforceRunGuards) {
+          this.convergenceGuard.recordTabsOpened(urls.slice(0, createdIds.length));
+        }
 
         const lastTabId = createdIds[createdIds.length - 1];
         this.state.activeTabId = lastTabId;
         this.state.activeTabUrl = urls[urls.length - 1];
 
-        // 2. Group all tabs in ONE single API call & wait for ALL page loads in parallel
-        const [groupId] = await Promise.all([
-          safety.useTabGroup
-            ? ensureTabsInAgentGroup(createdIds, this.state.tabGroupId)
-            : Promise.resolve(this.state.tabGroupId),
+        // 2. Group all newly created tabs in ONE call & wait for ALL page loads in parallel
+        await Promise.all([
+          this.groupTabsSafely(createdIds, safety),
           Promise.all(createdIds.map((id) => waitForTabLoad(id, 10_000))),
         ]);
-        this.state.tabGroupId = groupId;
         await new Promise((r) => setTimeout(r, 80));
 
         if (!readAll) {
@@ -1523,7 +1835,8 @@ export class AgentRunner {
             try {
               const snap = await getPageSnapshot(
                 id,
-                idx === createdIds.length - 1 && safety.highlightElements
+                idx === createdIds.length - 1 && safety.highlightElements,
+                safety.blockedDomains
               );
               return { id, snap, error: null as string | null };
             } catch (err) {
@@ -1588,7 +1901,7 @@ export class AgentRunner {
               return { id, snap: null, error: `受限域名已拦截：${tab.url}` };
             }
             try {
-              const snap = await getPageSnapshot(id, false);
+              const snap = await getPageSnapshot(id, false, safety.blockedDomains);
               return { id, snap, error: null as string | null };
             } catch (err) {
               return {
@@ -1715,13 +2028,13 @@ export class AgentRunner {
         this.state.activeTabId = targetTabId;
         this.state.activeTabUrl = targetTab.url;
         this.state.activeTabTitle = targetTab.title;
-        const [groupId, snap] = await Promise.all([
-          safety.useTabGroup
-            ? ensureTabInAgentGroup(targetTabId, this.state.tabGroupId)
-            : Promise.resolve(this.state.tabGroupId),
-          getPageSnapshot(targetTabId, safety.highlightElements),
-        ]);
-        this.state.tabGroupId = groupId;
+        // Switching to inspect a tab does not hijack an unrelated tab into the AnySail group;
+        // it will join the group only if AnySail actually interacts with it.
+        const snap = await getPageSnapshot(
+          targetTabId,
+          safety.highlightElements,
+          safety.blockedDomains
+        );
         this.latestSnapshot = snap;
         return {
           summary: `已切换至标签页「${targetTab.title ?? targetTabId}」`,

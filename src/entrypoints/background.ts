@@ -189,6 +189,11 @@ export default defineBackground(() => {
               sendResponse({ ok: true, state: runner.getState() });
               return;
 
+            case 'AGENT_RESUME':
+              await runner.resume(message.providerId, message.hint);
+              sendResponse({ ok: true, state: runner.getState() });
+              return;
+
             case 'AGENT_STOP':
               runner.stop(message.reason);
               sendResponse({ ok: true, state: runner.getState() });

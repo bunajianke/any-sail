@@ -57,8 +57,17 @@ export const ANYSAIL_MCP_TOOLS: ExposedMcpTool[] = [
     browserTool: 'get_page_state',
     kind: 'tool',
     description:
-      'Inspect the active Chrome tab (including open Shadow DOM and same-origin iframes). Returns URL, title, numbered interactive elements ([1], [2], ...), and redacted visible text.',
-    inputSchema: { type: 'object', properties: {} },
+      'Inspect the active Chrome tab (including open Shadow DOM and cross-origin iframes such as login/payment popups). Compact viewport-first output by default to save tokens; pass full=true to include offscreen elements, expanded navigation lists, and full text.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        full: {
+          type: 'boolean',
+          description:
+            'Set true to expand offscreen elements, folded navigation links, and full page text (default false).',
+        },
+      },
+    },
   },
   {
     name: 'browser_open_tabs',
@@ -211,12 +220,17 @@ export const ANYSAIL_MCP_TOOLS: ExposedMcpTool[] = [
     name: 'browser_scroll_page',
     browserTool: 'scroll_page',
     kind: 'tool',
-    description: 'Scroll the active page up, down, to top, or to bottom and return updated page state.',
+    description:
+      'Scroll the active page or an inner scrollable panel/dialog up, down, to top, or to bottom and return updated page state.',
     inputSchema: {
       type: 'object',
       properties: {
         direction: { type: 'string', enum: ['down', 'up', 'top', 'bottom'] },
         amount: { type: 'integer', description: 'Optional pixel distance.' },
+        element_id: {
+          type: 'integer',
+          description: 'Optional element_id inside a specific inner scrollable container.',
+        },
       },
       required: ['direction'],
     },
@@ -417,7 +431,7 @@ function startStdioMcpServer() {
         result: {
           protocolVersion: '2024-11-05',
           capabilities: { tools: {} },
-          serverInfo: { name: 'anysail-browser-mcp', version: '0.2.0' },
+          serverInfo: { name: 'anysail-browser-mcp', version: '0.3.0' },
         },
       });
       return;

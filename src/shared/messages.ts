@@ -10,6 +10,7 @@ import type {
 
 export type BackgroundRequest =
   | { type: 'AGENT_START'; goal: string; providerId?: string; newSession?: boolean }
+  | { type: 'AGENT_RESUME'; providerId?: string; hint?: string }
   | { type: 'AGENT_STOP'; reason?: string }
   | { type: 'AGENT_CLEAR' }
   | { type: 'AGENT_GET_STATE' }
@@ -48,16 +49,32 @@ export type BackgroundEvent =
   | { type: 'SESSIONS_UPDATE'; sessions: SessionSummary[] }
   | { type: 'REMOTE_STATUS_UPDATE'; status: RemoteControlStatus };
 
+export type VirtualCursorEffect = 'move' | 'click' | 'type' | 'scroll_up' | 'scroll_down';
+
 export type ContentScriptAction =
   | { type: 'CS_PING' }
   | { type: 'CS_GET_SNAPSHOT'; highlight: boolean }
   | { type: 'CS_SET_OVERLAY'; active: boolean; statusText?: string }
   | { type: 'CS_CLEAR_HIGHLIGHTS' }
+  | {
+      type: 'CS_CURSOR_MOVE';
+      x: number;
+      y: number;
+      effect?: VirtualCursorEffect;
+      label?: string;
+      suppressInterruptMs?: number;
+    }
   | { type: 'CS_PREPARE_ELEMENT'; elementId: number; focus?: boolean; clearValue?: boolean }
+  | { type: 'CS_PREPARE_SCROLL'; direction: 'up' | 'down' | 'top' | 'bottom'; elementId?: number }
   | { type: 'CS_CLICK'; elementId: number }
   | { type: 'CS_TYPE'; elementId: number; text: string; clearFirst?: boolean; pressEnter?: boolean }
   | { type: 'CS_SELECT'; elementId: number; value: string }
-  | { type: 'CS_SCROLL'; direction: 'up' | 'down' | 'top' | 'bottom'; amount?: number }
+  | {
+      type: 'CS_SCROLL';
+      direction: 'up' | 'down' | 'top' | 'bottom';
+      amount?: number;
+      elementId?: number;
+    }
   | { type: 'CS_PRESS_KEY'; key: string };
 
 export type ContentScriptResponse =
@@ -66,6 +83,7 @@ export type ContentScriptResponse =
       snapshot?: PageSnapshot;
       message?: string;
       point?: { x: number; y: number };
+      targetLabel?: string;
     }
   | { ok: false; error: string };
 

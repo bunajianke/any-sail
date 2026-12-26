@@ -4,10 +4,16 @@ export const BROWSER_TOOLS: ToolDefinition[] = [
   {
     name: 'get_page_state',
     description:
-      'Inspect the active browser tab: returns URL, title, scroll position, numbered interactive elements ([1], [2], ...), and visible page text. Always call this after navigation or when element IDs may have changed.',
+      'Inspect the active browser tab (including open Shadow DOM and cross-origin iframes such as login/payment popups). By default returns a compact token-saving snapshot (viewport interactive elements, folded repetitive navigation links, concise viewport text). Pass `full: true` only when you need offscreen elements, expanded navigation lists, or longer page text.',
     parameters: {
       type: 'object',
-      properties: {},
+      properties: {
+        full: {
+          type: 'boolean',
+          description:
+            'Set true to include offscreen elements, unfold navigation links, and return extended page text (default false).',
+        },
+      },
       required: [],
     },
   },
@@ -88,7 +94,8 @@ export const BROWSER_TOOLS: ToolDefinition[] = [
   },
   {
     name: 'scroll_page',
-    description: 'Scroll the active page up, down, to top, or to bottom to reveal more content.',
+    description:
+      'Scroll the active page (or an inner scrollable container/modal automatically) up, down, to top, or to bottom to reveal more content.',
     parameters: {
       type: 'object',
       properties: {
@@ -100,6 +107,11 @@ export const BROWSER_TOOLS: ToolDefinition[] = [
         amount: {
           type: 'integer',
           description: 'Optional pixel distance for up/down scroll.',
+        },
+        element_id: {
+          type: 'integer',
+          description:
+            'Optional element_id inside a specific scrollable panel or list to scroll that container directly.',
         },
       },
       required: ['direction'],
@@ -289,12 +301,69 @@ export const BROWSER_TOOLS: ToolDefinition[] = [
   },
 ];
 
+const KEY_NAV_LABEL_RE =
+  /(登录|注册|搜索|发布|购物车|消息|我的|排序|筛选|价格|确认|提交|快速进入|login|sign\s*in|search|cart|sort|filter|price|submit)/i;
+
+function compactHref(rawHref: string, full: boolean): string | undefined {
+  const trimmed = rawHref.trim();
+  if (!trimmed || trimmed === '#' || trimmed.startsWith('javascript:')) return undefined;
+  if (full) return trimmed.slice(0, 180);
+  try {
+    const u = new URL(trimmed);
+    const noisy = [
+      'spm',
+      'scm',
+      'pvid',
+      'bxsign',
+      'utm_source',
+      'utm_medium',
+      'utm_campaign',
+      'utm_term',
+      'utm_content',
+      'from',
+      'tracelog',
+    ];
+    for (const k of noisy) u.searchParams.delete(k);
+    const cleaned = `${u.origin}${u.pathname}${u.search}`;
+    return cleaned.length > 60 ? `${cleaned.slice(0, 57)}...` : cleaned;
+  } catch {
+    return trimmed.length > 60 ? `${trimmed.slice(0, 57)}...` : trimmed;
+  }
+}
+
+function formatSingleElementLine(
+  el: PageSnapshot['elements'][number],
+  full: boolean
+): string {
+  const attrs: string[] = [];
+  if (el.role) attrs.push(`role=${el.role}`);
+  if (el.type) attrs.push(`type=${el.type}`);
+  if (el.ariaLabel && el.ariaLabel !== el.text) attrs.push(`aria="${el.ariaLabel}"`);
+  if (el.placeholder) attrs.push(`placeholder="${el.placeholder}"`);
+  if (el.value !== undefined && el.value !== '') attrs.push(`value="${el.value}"`);
+  if (el.checked !== undefined) attrs.push(`checked=${el.checked}`);
+  if (el.disabled) attrs.push('disabled');
+  if (el.redacted) attrs.push('SENSITIVE_REDACTED');
+  if (el.href) {
+    const h = compactHref(el.href, full);
+    if (h) attrs.push(`href="${h}"`);
+  }
+  if (el.frameOrigin) attrs.push(`iframe=${el.frameOrigin}`);
+  if (!el.inViewport) attrs.push('offscreen');
+
+  const textPart = el.text ? ` "${el.text}"` : '';
+  const attrPart = attrs.length > 0 ? ` (${attrs.join(', ')})` : '';
+  return `[${el.id}] <${el.tag}>${textPart}${attrPart}`;
+}
+
 export function formatSnapshotForLLM(
   snapshot: PageSnapshot,
-  options?: { maxElements?: number; maxTextChars?: number }
+  options?: { full?: boolean; maxElements?: number; maxTextChars?: number }
 ): string {
-  const maxElements = options?.maxElements ?? 80;
-  const maxTextChars = options?.maxTextChars ?? 9000;
+  const full = Boolean(options?.full);
+  const maxElements = options?.maxElements ?? (full ? 100 : 35);
+  const maxTextChars = options?.maxTextChars ?? (full ? 8000 : 1800);
+
   const lines: string[] = [
     `URL: ${snapshot.url}`,
     `Title: ${snapshot.title}`,
@@ -307,34 +376,93 @@ export function formatSnapshotForLLM(
     );
   }
 
-  lines.push('', 'Interactive Elements:');
-  const shownElements = snapshot.elements.slice(0, maxElements);
-  if (shownElements.length === 0) {
-    lines.push('(No interactive elements detected)');
-  } else {
-    for (const el of shownElements) {
-      const attrs: string[] = [];
-      if (el.role) attrs.push(`role=${el.role}`);
-      if (el.type) attrs.push(`type=${el.type}`);
-      if (el.ariaLabel) attrs.push(`aria="${el.ariaLabel}"`);
-      if (el.placeholder) attrs.push(`placeholder="${el.placeholder}"`);
-      if (el.value !== undefined && el.value !== '') attrs.push(`value="${el.value}"`);
-      if (el.checked !== undefined) attrs.push(`checked=${el.checked}`);
-      if (el.disabled) attrs.push('disabled');
-      if (el.redacted) attrs.push('SENSITIVE_REDACTED');
-      if (el.href) attrs.push(`href="${el.href}"`);
-      if (!el.inViewport) attrs.push('offscreen');
+  const topElements = snapshot.elements.filter((el) => !el.frameId);
+  const iframeElements = snapshot.elements.filter((el) => Boolean(el.frameId));
 
-      const textPart = el.text ? ` "${el.text}"` : '';
-      const attrPart = attrs.length > 0 ? ` (${attrs.join(', ')})` : '';
-      lines.push(`[${el.id}] <${el.tag}>${textPart}${attrPart}`);
+  // Cross-origin iframes (login / payment / verification modals) are always surfaced first
+  // so heavy homepage navigation never pushes modal buttons out of the token budget.
+  if (snapshot.iframes && snapshot.iframes.length > 0) {
+    lines.push('', 'Cross-Origin Iframes (Modals / Embedded Views):');
+    for (const frame of snapshot.iframes) {
+      lines.push(
+        `- [iframe: ${frame.origin}]${frame.title ? ` "${frame.title}"` : ''} (${frame.url.slice(0, 90)})`
+      );
+      if (frame.textExcerpt) {
+        lines.push(`  Text: ${frame.textExcerpt.slice(0, full ? 900 : 360)}`);
+      }
+      const frameEls = iframeElements.filter((el) => el.frameId === frame.frameId);
+      if (frameEls.length > 0) {
+        for (const el of frameEls.slice(0, full ? 35 : 20)) {
+          lines.push(`  ${formatSingleElementLine(el, full)}`);
+        }
+      }
     }
   }
 
-  const excerpt = snapshot.textExcerpt
-    ? snapshot.textExcerpt.slice(0, maxTextChars)
-    : '(empty)';
-  lines.push('', 'Visible Page Text Excerpt:', excerpt);
+  lines.push('', full ? 'Interactive Elements (Full):' : 'Interactive Elements (Viewport Compact):');
+
+  const viewportTop = full ? topElements : topElements.filter((el) => el.inViewport);
+  const omittedOffscreen = full ? 0 : topElements.length - viewportTop.length;
+
+  let foldedNavLabels: string[] = [];
+  let candidateElements = viewportTop;
+
+  if (!full) {
+    const foldableNav = viewportTop.filter(
+      (el) => el.inNav && !KEY_NAV_LABEL_RE.test(`${el.text} ${el.ariaLabel ?? ''}`)
+    );
+    if (foldableNav.length > 4) {
+      const keepIds = new Set(foldableNav.slice(0, 3).map((el) => el.id));
+      const foldIds = new Set(foldableNav.slice(3).map((el) => el.id));
+      foldedNavLabels = foldableNav
+        .slice(3)
+        .map((el) => el.text || el.ariaLabel || el.tag)
+        .filter(Boolean);
+      candidateElements = viewportTop.filter((el) => !foldIds.has(el.id) || keepIds.has(el.id));
+    }
+  }
+
+  const shownElements = candidateElements.slice(0, maxElements);
+  const truncatedExtra = Math.max(0, candidateElements.length - shownElements.length);
+
+  if (shownElements.length === 0 && iframeElements.length === 0) {
+    lines.push('(No interactive elements detected)');
+  } else {
+    for (const el of shownElements) {
+      lines.push(formatSingleElementLine(el, full));
+    }
+  }
+
+  if (foldedNavLabels.length > 0) {
+    const sample = foldedNavLabels
+      .slice(0, 6)
+      .map((l) => `"${l.slice(0, 16)}"`)
+      .join(', ');
+    lines.push(
+      `... (+${foldedNavLabels.length} repetitive nav/category links folded: ${sample}${
+        foldedNavLabels.length > 6 ? ', ...' : ''
+      }; pass full=true to expand)`
+    );
+  }
+  if (truncatedExtra > 0 || omittedOffscreen > 0) {
+    const notes: string[] = [];
+    if (truncatedExtra > 0) notes.push(`${truncatedExtra} more viewport elements`);
+    if (omittedOffscreen > 0) notes.push(`${omittedOffscreen} offscreen elements`);
+    lines.push(
+      `... (omitted ${notes.join(' and ')}; scroll_page or call get_page_state with full=true to inspect)`
+    );
+  }
+
+  const baseText = full
+    ? snapshot.textExcerpt
+    : snapshot.viewportTextExcerpt || snapshot.textExcerpt;
+  const normalizedText = (baseText ?? '').replace(/\s+/g, ' ').trim();
+  const excerpt =
+    normalizedText.length > maxTextChars
+      ? `${normalizedText.slice(0, maxTextChars)}... (truncated, total ${normalizedText.length} chars; pass full=true for full text)`
+      : normalizedText || '(empty)';
+
+  lines.push('', full ? 'Page Text Excerpt (Full):' : 'Visible Viewport Text:', excerpt);
   return lines.join('\n');
 }
 

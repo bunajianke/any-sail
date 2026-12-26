@@ -128,7 +128,20 @@ export interface InteractiveElementInfo {
   disabled?: boolean;
   redacted?: boolean;
   inViewport: boolean;
+  inNav?: boolean;
+  frameId?: number;
+  frameOrigin?: string;
+  frameLocalId?: number;
   rect: { x: number; y: number; width: number; height: number };
+}
+
+export interface IframeSnapshotSummary {
+  frameId: number;
+  url: string;
+  origin: string;
+  title?: string;
+  textExcerpt: string;
+  elementIds: number[];
 }
 
 export interface PageSnapshot {
@@ -139,7 +152,9 @@ export interface PageSnapshot {
   viewportHeight: number;
   viewportWidth: number;
   textExcerpt: string;
+  viewportTextExcerpt?: string;
   elements: InteractiveElementInfo[];
+  iframes?: IframeSnapshotSummary[];
   redactedCount: number;
   capturedAt: number;
 }

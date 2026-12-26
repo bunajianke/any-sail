@@ -19,42 +19,82 @@ import {
   type ChatCompletionRequest,
 } from './protocol';
 import { extensionRemoteHub, type RemoteCommandResult } from './remote-hub';
+import { encodeBridgePairCode } from '../src/shared/pair-code';
 
 const HOST = '127.0.0.1';
 const PORT = Number(process.env.ANYSAIL_BRIDGE_PORT || 4319);
 const ALLOW_NO_AUTH = process.env.ANYSAIL_BRIDGE_NO_AUTH === '1';
+const BRIDGE_BASE_URL = `http://${HOST}:${PORT}/v1`;
 
 function loadOrCreatePersistentToken(): string {
   const envToken = process.env.ANYSAIL_BRIDGE_TOKEN?.trim();
-  if (envToken) return envToken;
-
   const configDir = path.join(os.homedir(), '.anysail');
   const configFile = path.join(configDir, 'bridge.json');
-  try {
-    const raw = fs.readFileSync(configFile, 'utf8');
-    const parsed = JSON.parse(raw) as { token?: unknown };
-    if (typeof parsed.token === 'string' && parsed.token.trim().length >= 16) {
-      return parsed.token.trim();
+
+  let token = envToken || '';
+  let existingCreatedAt: string | undefined;
+  let needsRewrite = false;
+
+  if (!token) {
+    try {
+      const raw = fs.readFileSync(configFile, 'utf8');
+      const parsed = JSON.parse(raw) as {
+        token?: unknown;
+        createdAt?: unknown;
+        baseUrl?: unknown;
+        pairCode?: unknown;
+      };
+      if (typeof parsed.token === 'string' && parsed.token.trim().length >= 16) {
+        token = parsed.token.trim();
+        if (typeof parsed.createdAt === 'string') existingCreatedAt = parsed.createdAt;
+        const expectedPairCode = encodeBridgePairCode({
+          baseUrl: BRIDGE_BASE_URL,
+          token,
+        });
+        if (parsed.baseUrl !== BRIDGE_BASE_URL || parsed.pairCode !== expectedPairCode) {
+          needsRewrite = true;
+        }
+      }
+    } catch {
+      // First run or unreadable config — generate a fresh persistent token
     }
-  } catch {
-    // First run or unreadable config — generate a fresh persistent token
   }
 
-  const generated = `anysail-local-${crypto.randomBytes(16).toString('hex')}`;
-  try {
-    fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(
-      configFile,
-      `${JSON.stringify({ token: generated, createdAt: new Date().toISOString() }, null, 2)}\n`,
-      { encoding: 'utf8', mode: 0o600 }
-    );
-  } catch {
-    // Non-fatal if home directory is read-only
+  if (!token) {
+    token = `anysail-local-${crypto.randomBytes(16).toString('hex')}`;
+    needsRewrite = true;
   }
-  return generated;
+
+  if (needsRewrite && !envToken) {
+    const pairCode = encodeBridgePairCode({ baseUrl: BRIDGE_BASE_URL, token });
+    try {
+      fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(
+        configFile,
+        `${JSON.stringify(
+          {
+            token,
+            baseUrl: BRIDGE_BASE_URL,
+            pairCode,
+            createdAt: existingCreatedAt ?? new Date().toISOString(),
+          },
+          null,
+          2
+        )}\n`,
+        { encoding: 'utf8', mode: 0o600 }
+      );
+    } catch {
+      // Non-fatal if home directory is read-only
+    }
+  }
+  return token;
 }
 
 const BRIDGE_TOKEN = loadOrCreatePersistentToken();
+const BRIDGE_PAIR_CODE = encodeBridgePairCode({
+  baseUrl: BRIDGE_BASE_URL,
+  token: BRIDGE_TOKEN,
+});
 
 export function isAllowedOrigin(origin: string | undefined): boolean {
   if (!origin) return true; // non-browser local tools (curl, Node)
@@ -518,6 +558,9 @@ async function startServer() {
     console.log(
       `  Token    : ${ALLOW_NO_AUTH ? '(已禁用鉴权)' : BRIDGE_TOKEN}`
     );
+    if (!ALLOW_NO_AUTH) {
+      console.log(`  Pair Code: ${BRIDGE_PAIR_CODE}`);
+    }
     console.log(
       `  Codex CLI: ${
         codexStatus.available

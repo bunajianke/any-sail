@@ -38,6 +38,8 @@ import {
   parseAndMergeSkillBundle,
 } from '@/core/skills/template';
 import { getLocalAiSetupPrompt } from '@/shared/bridge-prompt';
+import { decodeBridgePairCode } from '@/shared/pair-code';
+import { getRemoteMcpSetupPrompt } from '@/shared/remote-prompt';
 import {
   BUILTIN_LOCALE_OPTIONS,
   createTranslator,
@@ -120,6 +122,7 @@ const AI_LANGUAGE_SUGGESTIONS = [
 
 export default function App() {
   const [settings, setSettings] = useState<ExtensionSettings | null>(null);
+  const settingsRef = useRef<ExtensionSettings | null>(null);
   const [logs, setLogs] = useState<ActivityLogEntry[]>([]);
   const [tab, setTab] = useState<OptionsTab>(() => readTabFromHash() ?? 'providers');
   const [editing, setEditing] = useState<ProviderProfile | null>(null);
@@ -131,6 +134,10 @@ export default function App() {
   const [mcpSampleCopied, setMcpSampleCopied] = useState(false);
   const [remoteStatus, setRemoteStatus] = useState<RemoteControlStatus | null>(null);
   const [remoteSnippetCopied, setRemoteSnippetCopied] = useState(false);
+  const [remotePromptCopied, setRemotePromptCopied] = useState(false);
+  const [showRemotePrompt, setShowRemotePrompt] = useState(false);
+  const [pairCodeInput, setPairCodeInput] = useState('');
+  const [pairError, setPairError] = useState<string | null>(null);
   const [runningScheduleId, setRunningScheduleId] = useState<string | null>(null);
   const skillImportInputRef = useRef<HTMLInputElement>(null);
   const [showKey, setShowKey] = useState(false);
@@ -164,6 +171,11 @@ export default function App() {
     [resolvedCode, resolvedLabel]
   );
 
+  const remoteMcpSetupPrompt = useMemo(
+    () => getRemoteMcpSetupPrompt(resolvedCode),
+    [resolvedCode]
+  );
+
   async function handleCopySetupPrompt() {
     try {
       await navigator.clipboard.writeText(localSetupPrompt);
@@ -175,8 +187,66 @@ export default function App() {
     }
   }
 
+  async function handleCopyRemoteSetupPrompt() {
+    try {
+      await navigator.clipboard.writeText(remoteMcpSetupPrompt);
+      setRemotePromptCopied(true);
+      flashSaved('已复制给本机 AI 的部署提示词');
+      setTimeout(() => setRemotePromptCopied(false), 2200);
+    } catch {
+      setShowRemotePrompt(true);
+    }
+  }
+
+  async function applyPairCode(rawInput: string) {
+    const base = settingsRef.current ?? settings;
+    if (!base) return;
+    setPairError(null);
+    try {
+      const { baseUrl, token } = decodeBridgePairCode(rawInput);
+      const next: ExtensionSettings = {
+        ...base,
+        remoteControl: {
+          ...base.remoteControl,
+          enabled: true,
+          baseUrl,
+          apiKey: token,
+        },
+        mcpBridge: {
+          ...base.mcpBridge,
+          baseUrl: base.mcpBridge.baseUrl || baseUrl,
+          apiKey: base.mcpBridge.apiKey || token,
+        },
+      };
+      await persist(next, '配对已导入，正在连接本机桥接…');
+      setPairCodeInput('');
+      const res = (await chrome.runtime.sendMessage({
+        type: 'REMOTE_RECONNECT',
+      } satisfies BackgroundRequest)) as { ok?: boolean; status?: RemoteControlStatus };
+      if (res?.status) setRemoteStatus(res.status);
+    } catch (err) {
+      setPairError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handlePastePairFromClipboard() {
+    setPairError(null);
+    try {
+      const text = await navigator.clipboard.readText();
+      if (!text.trim()) {
+        setPairError('剪贴板为空，请先复制桥接配对码或 Token');
+        return;
+      }
+      setPairCodeInput(text.trim());
+      await applyPairCode(text);
+    } catch {
+      setPairError('无法直接读取剪贴板，请将配对码手动粘贴到上方输入框后点击「配对并连接」');
+    }
+  }
+
   useEffect(() => {
     void loadSettings().then((s) => {
+      settingsRef.current = s;
       setSettings(s);
       setBlockedDomainsText(s.safety.blockedDomains.join('\n'));
       setMaxStepsText(String(s.safety.maxSteps));
@@ -198,6 +268,7 @@ export default function App() {
     ) => {
       if (area === 'local' && changes.anysail_settings_v1) {
         void loadSettings().then((s) => {
+          settingsRef.current = s;
           setSettings(s);
         });
       }
@@ -234,7 +305,13 @@ export default function App() {
     setTimeout(() => setSavedNotice(null), 2200);
   }
 
+  function updateSettingsState(next: ExtensionSettings) {
+    settingsRef.current = next;
+    setSettings(next);
+  }
+
   async function persist(next: ExtensionSettings, msg = '已保存') {
+    settingsRef.current = next;
     setSettings(next);
     await saveSettings(next);
     flashSaved(msg);
@@ -553,6 +630,9 @@ export default function App() {
 
   async function handleRemoteReconnect() {
     try {
+      if (settingsRef.current) {
+        await saveSettings(settingsRef.current);
+      }
       const res = (await chrome.runtime.sendMessage({
         type: 'REMOTE_RECONNECT',
       } satisfies BackgroundRequest)) as { ok?: boolean; status?: RemoteControlStatus };
@@ -1238,21 +1318,194 @@ export default function App() {
                   <input
                     type="checkbox"
                     checked={settings.remoteControl.allowTaskDelegation}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const base = settingsRef.current ?? settings;
                       void persist(
                         {
-                          ...settings,
+                          ...base,
                           remoteControl: {
-                            ...settings.remoteControl,
+                            ...base.remoteControl,
                             allowTaskDelegation: e.target.checked,
                           },
                         },
                         t('saved')
-                      )
-                    }
+                      );
+                    }}
                     className="h-4 w-4 accent-[#0071e3]"
                   />
                 </label>
+              </div>
+
+              {/* One-click AI Auto-Setup Prompt */}
+              <div className="rounded-2xl bg-[#0071e3]/7 p-3.5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="space-y-0.5 min-w-0 flex-1">
+                    <div className="text-xs font-semibold text-[var(--text)]">
+                      不懂命令行？把提示词发给本机 AI 自动装好并配对
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-[var(--text-2)]">
+                      直接发给 Codex、Claude Code、Cursor、Antigravity 等本机 AI，它会自动启动桥接、写好自己的 MCP 配置并吐出一行配对码。
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setShowRemotePrompt((v) => !v)}
+                      className="rounded-full bg-[var(--fill)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-2)] hover:bg-[var(--fill-hover)] hover:text-[var(--text)] cursor-pointer"
+                    >
+                      {showRemotePrompt ? '收起' : '预览'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyRemoteSetupPrompt()}
+                      className="inline-flex items-center gap-1 rounded-full bg-[#0071e3] px-3 py-1 text-[11px] font-medium text-white hover:bg-[#0062c4] cursor-pointer"
+                    >
+                      {remotePromptCopied ? (
+                        <>
+                          <Check className="h-3 w-3" />
+                          <span>已复制</span>
+                        </>
+                      ) : (
+                        <>
+                          <Sparkles className="h-3 w-3" />
+                          <span>复制给本机 AI</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+                {showRemotePrompt && (
+                  <pre className="max-h-52 overflow-y-auto whitespace-pre-wrap rounded-xl bg-[var(--surface-solid)] p-3 font-mono text-[11px] leading-relaxed text-[var(--text-body)]">
+                    {remoteMcpSetupPrompt}
+                  </pre>
+                )}
+              </div>
+
+              {/* Quick Single-Line Pair Code Import */}
+              <div className="space-y-1.5 rounded-2xl bg-[var(--fill-subtle)] p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[var(--text)]">
+                    一键配对（粘贴配对码自动填入并连接）
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handlePastePairFromClipboard()}
+                    className="rounded-full bg-[var(--fill)] px-2.5 py-1 text-[10.5px] font-medium text-[var(--accent)] hover:bg-[var(--fill-hover)] cursor-pointer"
+                  >
+                    从剪贴板粘贴配对
+                  </button>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    value={pairCodeInput}
+                    onChange={(e) => {
+                      setPairCodeInput(e.target.value);
+                      if (pairError) setPairError(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && pairCodeInput.trim()) {
+                        e.preventDefault();
+                        void applyPairCode(pairCodeInput);
+                      }
+                    }}
+                    placeholder="粘贴 anysail-pair://v1/...、bridge.json 或本机 Token"
+                    className="min-w-0 flex-1 rounded-xl bg-[var(--fill)] px-3 py-2 font-mono text-xs text-[var(--text)] outline-none focus:bg-[var(--input-focus)] focus:ring-2 focus:ring-[#0071e3]/25"
+                  />
+                  <button
+                    type="button"
+                    disabled={!pairCodeInput.trim()}
+                    onClick={() => void applyPairCode(pairCodeInput)}
+                    className="rounded-full bg-[#0071e3] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#0062c4] disabled:opacity-45 cursor-pointer shrink-0"
+                  >
+                    配对并连接
+                  </button>
+                </div>
+                {pairError && (
+                  <p className="text-[11px] text-[var(--danger-text)]">{pairError}</p>
+                )}
+              </div>
+
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <label className="text-[11px] font-medium text-[var(--text-2)]">
+                    Bridge Base URL
+                  </label>
+                  <input
+                    type="url"
+                    value={settings.remoteControl.baseUrl}
+                    onChange={(e) => {
+                      const base = settingsRef.current ?? settings;
+                      updateSettingsState({
+                        ...base,
+                        remoteControl: {
+                          ...base.remoteControl,
+                          baseUrl: e.target.value,
+                        },
+                      });
+                    }}
+                    onBlur={(e) => {
+                      const base = settingsRef.current ?? settings;
+                      const value = e.target.value.trim() || 'http://127.0.0.1:4319/v1';
+                      void persist(
+                        {
+                          ...base,
+                          remoteControl: {
+                            ...base.remoteControl,
+                            baseUrl: value,
+                          },
+                        },
+                        t('saved')
+                      );
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.currentTarget.blur();
+                      }
+                    }}
+                    className="w-full rounded-xl bg-[var(--fill)] px-3 py-2 font-mono text-xs text-[var(--text)] outline-none focus:bg-[var(--input-focus)] focus:ring-2 focus:ring-[#0071e3]/25"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11px] font-medium text-[var(--text-2)]">
+                    Bridge Token（留空则复用下方 MCP 或本地 CLI Token）
+                  </label>
+                  <input
+                    type="password"
+                    value={settings.remoteControl.apiKey}
+                    onChange={(e) => {
+                      const base = settingsRef.current ?? settings;
+                      updateSettingsState({
+                        ...base,
+                        remoteControl: {
+                          ...base.remoteControl,
+                          apiKey: e.target.value,
+                        },
+                      });
+                    }}
+                    onBlur={(e) => {
+                      const base = settingsRef.current ?? settings;
+                      const value = e.target.value.trim();
+                      void persist(
+                        {
+                          ...base,
+                          remoteControl: {
+                            ...base.remoteControl,
+                            apiKey: value,
+                          },
+                        },
+                        t('saved')
+                      );
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.currentTarget.blur();
+                      }
+                    }}
+                    placeholder="填写 ~/.anysail/bridge.json 中的 token"
+                    className="w-full rounded-xl bg-[var(--fill)] px-3 py-2 font-mono text-xs text-[var(--text)] outline-none focus:bg-[var(--input-focus)] focus:ring-2 focus:ring-[#0071e3]/25"
+                  />
+                </div>
               </div>
 
               {remoteStatus?.lastError && settings.remoteControl.enabled && (
@@ -1484,16 +1737,35 @@ export default function App() {
                   <input
                     type="url"
                     value={settings.mcpBridge.baseUrl}
-                    onChange={(e) =>
-                      setSettings({
-                        ...settings,
+                    onChange={(e) => {
+                      const base = settingsRef.current ?? settings;
+                      updateSettingsState({
+                        ...base,
                         mcpBridge: {
-                          ...settings.mcpBridge,
+                          ...base.mcpBridge,
                           baseUrl: e.target.value,
                         },
-                      })
-                    }
-                    onBlur={() => void persist(settings, t('saved'))}
+                      });
+                    }}
+                    onBlur={(e) => {
+                      const base = settingsRef.current ?? settings;
+                      const value = e.target.value.trim() || 'http://127.0.0.1:4319/v1';
+                      void persist(
+                        {
+                          ...base,
+                          mcpBridge: {
+                            ...base.mcpBridge,
+                            baseUrl: value,
+                          },
+                        },
+                        t('saved')
+                      );
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.currentTarget.blur();
+                      }
+                    }}
                     className="w-full rounded-xl bg-[var(--fill)] px-3 py-2 font-mono text-xs text-[var(--text)] outline-none focus:bg-[var(--input-focus)] focus:ring-2 focus:ring-[#0071e3]/25"
                   />
                 </div>
@@ -1504,16 +1776,35 @@ export default function App() {
                   <input
                     type="password"
                     value={settings.mcpBridge.apiKey}
-                    onChange={(e) =>
-                      setSettings({
-                        ...settings,
+                    onChange={(e) => {
+                      const base = settingsRef.current ?? settings;
+                      updateSettingsState({
+                        ...base,
                         mcpBridge: {
-                          ...settings.mcpBridge,
+                          ...base.mcpBridge,
                           apiKey: e.target.value,
                         },
-                      })
-                    }
-                    onBlur={() => void persist(settings, t('saved'))}
+                      });
+                    }}
+                    onBlur={(e) => {
+                      const base = settingsRef.current ?? settings;
+                      const value = e.target.value.trim();
+                      void persist(
+                        {
+                          ...base,
+                          mcpBridge: {
+                            ...base.mcpBridge,
+                            apiKey: value,
+                          },
+                        },
+                        t('saved')
+                      );
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.currentTarget.blur();
+                      }
+                    }}
                     placeholder="自动读取 ~/.anysail/bridge.json"
                     className="w-full rounded-xl bg-[var(--fill)] px-3 py-2 font-mono text-xs text-[var(--text)] outline-none focus:bg-[var(--input-focus)] focus:ring-2 focus:ring-[#0071e3]/25"
                   />
