@@ -295,12 +295,14 @@ async function startServer() {
       res.writeHead(200, sseHeaders);
       const extId = url.searchParams.get('extensionId') ?? undefined;
       const version = url.searchParams.get('version') ?? undefined;
+      const profile = url.searchParams.get('profile') ?? undefined;
       console.log(
-        `[AnySail Remote] Chrome extension connected (${extId ?? 'unknown'})`
+        `[AnySail Remote] Chrome extension connected (profile=${profile ?? 'default'}, ext=${extId ?? 'unknown'})`
       );
       extensionRemoteHub.attachExtensionStream(res, {
         extensionId: extId,
         version,
+        profile,
       });
       return;
     }
@@ -327,6 +329,7 @@ async function startServer() {
           toolName?: string;
           args?: Record<string, unknown>;
           source?: string;
+          profile?: string;
         }>(req);
         if (!body.toolName) {
           sendJson(res, 400, { ok: false, error: { message: 'Missing toolName' } }, origin);
@@ -341,7 +344,8 @@ async function startServer() {
             source: body.source ?? 'external-api',
           },
           120_000,
-          controller.signal
+          controller.signal,
+          body.profile
         );
         console.log(
           `[AnySail Remote] tool ${body.toolName} done in ${Date.now() - started}ms (ok=${result.ok})`
@@ -364,6 +368,7 @@ async function startServer() {
           goal?: string;
           maxSteps?: number;
           source?: string;
+          profile?: string;
         }>(req);
         if (!body.goal || !body.goal.trim()) {
           sendJson(res, 400, { ok: false, error: { message: 'Missing goal' } }, origin);
@@ -378,7 +383,8 @@ async function startServer() {
             source: body.source ?? 'external-api',
           },
           240_000,
-          controller.signal
+          controller.signal,
+          body.profile
         );
         console.log(
           `[AnySail Remote] run_task done in ${Date.now() - started}ms (ok=${result.ok})`

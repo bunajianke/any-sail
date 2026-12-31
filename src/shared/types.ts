@@ -55,6 +55,7 @@ export interface RemoteControlSettings {
   baseUrl: string;
   apiKey: string;
   allowTaskDelegation: boolean;
+  profileName?: string;
 }
 
 export interface RemoteControlStatus {

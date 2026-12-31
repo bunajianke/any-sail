@@ -1,12 +1,16 @@
 {
   "name": "any-sail",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "type": "module",
-  "description": "AnySail — BYOK Chrome AI browser agent extension supporting any LLM via API key or local endpoint.",
+  "description": "AnySail — BYOK Chrome AI browser agent extension supporting any LLM via API key, local CLI login, or external MCP control.",
+  "bin": {
+    "anysail-bridge": "./bin/anysail-bridge.mjs"
+  },
   "scripts": {
     "dev": "wxt",
     "build": "wxt build",
+    "build:bridge": "node scripts/build-bridge.mjs",
     "zip": "wxt zip",
     "bridge": "tsx bridge/server.ts",
     "mcp": "tsx bridge/mcp-server.ts",

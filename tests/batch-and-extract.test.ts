@@ -51,6 +51,30 @@ describe('Script extraction security policy (allowlist, redaction, byte cap)', (
     expect(String(data.note)).not.toContain('4111-1111');
   });
 
+  it('preserves 13-digit Xianyu item URLs (both non-Luhn and Luhn-colliding) during extraction', () => {
+    const res = sanitizeExtractedResult(
+      {
+        items: [
+          {
+            title: 'DDR5 32G 内存条 A',
+            price: 520,
+            href: 'https://www.goofish.com/item?id=1023456789012',
+          },
+          {
+            title: 'DDR5 32G 内存条 B',
+            price: 510,
+            href: 'https://www.goofish.com/item?id=1000000000009',
+          },
+        ],
+      },
+      65536
+    );
+    expect(res.redactedCount).toBe(0);
+    const data = res.data as { items: Array<{ href: string }> };
+    expect(data.items[0].href).toBe('https://www.goofish.com/item?id=1023456789012');
+    expect(data.items[1].href).toBe('https://www.goofish.com/item?id=1000000000009');
+  });
+
   it('truncates oversized array results cleanly within maxBytes', () => {
     const bigList = Array.from({ length: 120 }, (_, i) => ({
       id: i,

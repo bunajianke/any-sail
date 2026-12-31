@@ -40,6 +40,7 @@ export function resolveEffectiveRemoteConfig(
     baseUrl: baseUrl.replace(/\/+$/, ''),
     apiKey,
     allowTaskDelegation: settings.remoteControl.allowTaskDelegation !== false,
+    profileName: settings.remoteControl.profileName?.trim() || 'default',
   };
 }
 
@@ -118,8 +119,9 @@ export class RemoteControlClient {
     this.abortController = controller;
 
     const extId = chrome.runtime?.id ?? 'unknown';
-    const version = chrome.runtime?.getManifest?.().version ?? '0.1.0';
-    const url = `${cfg.baseUrl}/remote/events?extensionId=${encodeURIComponent(extId)}&version=${encodeURIComponent(version)}`;
+    const version = chrome.runtime?.getManifest?.().version ?? '0.5.0';
+    const profile = cfg.profileName?.trim() || 'default';
+    const url = `${cfg.baseUrl}/remote/events?extensionId=${encodeURIComponent(extId)}&version=${encodeURIComponent(version)}&profile=${encodeURIComponent(profile)}`;
     const headers: Record<string, string> = {};
     if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
 

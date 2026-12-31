@@ -1,3 +1,7 @@
+import {
+  buildStableSelectorFromMeta,
+  type RecordedEvent,
+} from '@/core/recorder/generator';
 import { isSensitiveFieldMeta, redactSensitiveText } from '@/core/safety/redact';
 import type {
   ContentScriptAction,
@@ -10,6 +14,7 @@ import type { InteractiveElementInfo, PageSnapshot } from '@/shared/types';
 const OVERLAY_ROOT_ID = 'anysail-overlay-root';
 const SOM_ROOT_ID = 'anysail-som-root';
 const CURSOR_ROOT_ID = 'anysail-cursor-root';
+const RECORDER_ROOT_ID = 'anysail-recorder-root';
 const MAX_ELEMENTS = 120;
 const MAX_TEXT_LENGTH = 9000;
 const MAX_SIDEBAR_TEXT_LENGTH = 1800;
@@ -324,7 +329,8 @@ export default defineContentScript({
       if (
         el.closest(`#${OVERLAY_ROOT_ID}`) ||
         el.closest(`#${SOM_ROOT_ID}`) ||
-        el.closest(`#${CURSOR_ROOT_ID}`)
+        el.closest(`#${CURSOR_ROOT_ID}`) ||
+        el.closest(`#${RECORDER_ROOT_ID}`)
       ) {
         return false;
       }
@@ -1501,6 +1507,372 @@ export default defineContentScript({
       return { ok: true, message: `已发送按键 ${key}` };
     }
 
+    // --- Action Recorder (Record User Interactions -> Deterministic Batch JSON) ---
+    let recorderActive = false;
+    let recorderPickMode = false;
+    let recorderHoverBox: HTMLDivElement | null = null;
+    let recorderLastScrollY = window.scrollY;
+    let recorderScrollTimer: ReturnType<typeof setTimeout> | null = null;
+
+    function buildElementSelector(el: HTMLElement): string {
+      const parent = el.parentElement;
+      let nth = 1;
+      if (parent) {
+        const siblings = Array.from(parent.children).filter(
+          (c) => c.tagName === el.tagName
+        );
+        nth = siblings.indexOf(el) + 1;
+      }
+      return buildStableSelectorFromMeta({
+        tag: el.tagName.toLowerCase(),
+        id: el.id || undefined,
+        dataTestId: el.getAttribute('data-testid') || el.getAttribute('data-test') || undefined,
+        name: el.getAttribute('name') || undefined,
+        placeholder: el.getAttribute('placeholder') || undefined,
+        ariaLabel: el.getAttribute('aria-label') || undefined,
+        classes: Array.from(el.classList),
+        nthOfType: nth,
+      });
+    }
+
+    function sendRecordedEvent(event: RecordedEvent) {
+      const msg: ContentToBackgroundMessage = {
+        type: 'CS_RECORDER_EVENT',
+        event,
+      };
+      chrome.runtime.sendMessage(msg).catch(() => {});
+    }
+
+    function inferExtractSchemaFromCard(el: HTMLElement) {
+      // Walk up a couple levels to locate a repeating list card if user clicked inside one
+      let card: HTMLElement = el;
+      let cur: HTMLElement | null = el;
+      for (let i = 0; i < 4 && cur && cur !== document.body; i++) {
+        const parent = cur.parentElement;
+        if (parent && parent !== document.body) {
+          const sel = buildElementSelector(cur);
+          try {
+            const matches = document.querySelectorAll(sel);
+            if (matches.length >= 2 && matches.length <= 120) {
+              card = cur;
+              break;
+            }
+          } catch {
+            // ignore
+          }
+        }
+        cur = cur.parentElement;
+      }
+
+      const rootSel = buildElementSelector(card);
+      const fields: Record<
+        string,
+        string | { selector?: string; attr?: string; number?: boolean }
+      > = {};
+
+      const link = card.matches('a') ? card : card.querySelector<HTMLAnchorElement>('a[href]');
+      if (link) {
+        const linkSel = link === card ? undefined : buildElementSelector(link);
+        fields.href = { ...(linkSel ? { selector: linkSel } : {}), attr: 'href' };
+      }
+
+      const priceNode = Array.from(card.querySelectorAll<HTMLElement>('*')).find((n) => {
+        const t = (n.innerText || n.textContent || '').trim();
+        return n.childElementCount === 0 && /[¥￥$]\s*\d/.test(t) && t.length <= 24;
+      });
+      if (priceNode) {
+        fields.price = { selector: buildElementSelector(priceNode), number: true };
+      }
+
+      const titleNode = Array.from(
+        card.querySelectorAll<HTMLElement>('h1, h2, h3, h4, a, [class*="title"], [class*="name"], p, span')
+      ).find((n) => {
+        const t = (n.innerText || n.textContent || '').trim();
+        return t.length >= 4 && t.length <= 120 && n !== priceNode;
+      });
+      if (titleNode) {
+        fields.title = buildElementSelector(titleNode);
+      }
+
+      if (Object.keys(fields).length === 0) {
+        fields.text = '';
+      }
+
+      return { root: rootSel, limit: 20, fields };
+    }
+
+    function updateRecorderPickOverlay(target: HTMLElement | null) {
+      if (!recorderPickMode || !target || target.closest(`#${RECORDER_ROOT_ID}`)) {
+        if (recorderHoverBox) recorderHoverBox.style.display = 'none';
+        return;
+      }
+      if (!recorderHoverBox) {
+        recorderHoverBox = document.createElement('div');
+        recorderHoverBox.style.cssText =
+          'position:fixed;pointer-events:none;z-index:2147483645;border:2px solid #30d158;background:rgba(48,209,88,0.12);border-radius:8px;transition:all 80ms ease;';
+        document.documentElement.appendChild(recorderHoverBox);
+      }
+      const r = target.getBoundingClientRect();
+      recorderHoverBox.style.display = 'block';
+      recorderHoverBox.style.left = `${Math.round(r.left)}px`;
+      recorderHoverBox.style.top = `${Math.round(r.top)}px`;
+      recorderHoverBox.style.width = `${Math.round(r.width)}px`;
+      recorderHoverBox.style.height = `${Math.round(r.height)}px`;
+    }
+
+    function setRecorderUi(active: boolean) {
+      recorderActive = active;
+      recorderPickMode = false;
+      recorderHoverBox?.remove();
+      recorderHoverBox = null;
+      const existing = document.getElementById(RECORDER_ROOT_ID);
+      if (!active) {
+        existing?.remove();
+        return;
+      }
+      recorderLastScrollY = window.scrollY;
+      if (existing) return;
+
+      const host = document.createElement('div');
+      host.id = RECORDER_ROOT_ID;
+      host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483646;';
+      const shadow = host.attachShadow({ mode: 'open' });
+      shadow.innerHTML = `
+        <style>
+          .as-rec-dock {
+            position: fixed;
+            left: 50%;
+            bottom: 20px;
+            transform: translateX(-50%);
+            pointer-events: auto;
+            display: inline-flex;
+            align-items: center;
+            gap: 9px;
+            padding: 7px 10px 7px 13px;
+            border-radius: 999px;
+            background: rgba(18, 20, 26, 0.88);
+            backdrop-filter: blur(20px) saturate(180%);
+            -webkit-backdrop-filter: blur(20px) saturate(180%);
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            box-shadow: 0 12px 32px rgba(0, 0, 0, 0.34);
+            font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+            color: #ffffff;
+            font-size: 12px;
+            user-select: none;
+          }
+          .as-rec-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 999px;
+            background: #ff3b30;
+            box-shadow: 0 0 0 4px rgba(255, 59, 48, 0.25);
+          }
+          .as-rec-btn {
+            border: none;
+            border-radius: 999px;
+            padding: 4.5px 11px;
+            font-size: 11px;
+            font-weight: 600;
+            cursor: pointer;
+            background: rgba(255, 255, 255, 0.14);
+            color: #ffffff;
+          }
+          .as-rec-btn.active {
+            background: #30d158;
+            color: #0b160e;
+          }
+          .as-rec-stop {
+            border: none;
+            border-radius: 999px;
+            padding: 4.5px 12px;
+            font-size: 11px;
+            font-weight: 600;
+            cursor: pointer;
+            background: #ffffff;
+            color: #111318;
+          }
+        </style>
+        <div class="as-rec-dock">
+          <span class="as-rec-dot"></span>
+          <span data-rec-label="true">正在录制批量脚本</span>
+          <button type="button" class="as-rec-btn" data-rec-pick="true">框选提取卡片</button>
+          <button type="button" class="as-rec-stop" data-rec-stop="true">完成录制</button>
+        </div>
+      `;
+
+      const labelEl = shadow.querySelector('[data-rec-label]') as HTMLElement;
+      const pickBtn = shadow.querySelector('[data-rec-pick]') as HTMLButtonElement;
+      const stopBtn = shadow.querySelector('[data-rec-stop]') as HTMLButtonElement;
+
+      pickBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        recorderPickMode = !recorderPickMode;
+        pickBtn.classList.toggle('active', recorderPickMode);
+        labelEl.textContent = recorderPickMode
+          ? '请点击页面上的目标商品卡片'
+          : '正在录制批量脚本';
+        if (!recorderPickMode && recorderHoverBox) {
+          recorderHoverBox.style.display = 'none';
+        }
+      });
+
+      stopBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        setRecorderUi(false);
+        chrome.runtime
+          .sendMessage({ type: 'CS_RECORDER_STOP_REQUEST' } satisfies ContentToBackgroundMessage)
+          .catch(() => {});
+      });
+
+      document.documentElement.appendChild(host);
+    }
+
+    window.addEventListener(
+      'mousemove',
+      (e) => {
+        if (!recorderActive || !recorderPickMode) return;
+        updateRecorderPickOverlay(e.target as HTMLElement | null);
+      },
+      true
+    );
+
+    window.addEventListener(
+      'click',
+      (e) => {
+        if (!recorderActive || !e.isTrusted) return;
+        const rawTarget = e.target as HTMLElement | null;
+        if (!rawTarget || rawTarget.closest(`#${RECORDER_ROOT_ID}`)) return;
+
+        if (recorderPickMode) {
+          e.preventDefault();
+          e.stopPropagation();
+          const schema = inferExtractSchemaFromCard(rawTarget);
+          sendRecordedEvent({
+            kind: 'pick_extract',
+            schema,
+            url: window.location.href,
+            timestamp: Date.now(),
+          });
+          recorderPickMode = false;
+          if (recorderHoverBox) recorderHoverBox.style.display = 'none';
+          const root = document.getElementById(RECORDER_ROOT_ID)?.shadowRoot;
+          root?.querySelector('[data-rec-pick]')?.classList.remove('active');
+          const lbl = root?.querySelector('[data-rec-label]');
+          if (lbl) lbl.textContent = '已记录提取卡片，可继续录制或完成';
+          return;
+        }
+
+        const clickable =
+          (rawTarget.closest(
+            'button, a, [role="button"], [role="tab"], [role="link"], input[type="submit"], input[type="checkbox"], input[type="radio"]'
+          ) as HTMLElement | null) ?? rawTarget;
+        const tag = clickable.tagName.toLowerCase();
+        // Do not record clicks on text inputs (typing listener captures them cleanly)
+        if (tag === 'input' || tag === 'textarea') {
+          const inpType = (clickable as HTMLInputElement).type;
+          if (!['button', 'submit', 'checkbox', 'radio'].includes(inpType)) return;
+        }
+        const text = (clickable.innerText || clickable.textContent || '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 40);
+        sendRecordedEvent({
+          kind: 'click',
+          selector: buildElementSelector(clickable),
+          text: text || undefined,
+          url: window.location.href,
+          timestamp: Date.now(),
+        });
+      },
+      true
+    );
+
+    window.addEventListener(
+      'change',
+      (e) => {
+        if (!recorderActive || !e.isTrusted) return;
+        const el = e.target as HTMLElement | null;
+        if (!el || el.closest(`#${RECORDER_ROOT_ID}`)) return;
+        const tag = el.tagName.toLowerCase();
+        if (tag !== 'input' && tag !== 'textarea') return;
+        const inp = el as HTMLInputElement | HTMLTextAreaElement;
+        if (
+          isSensitiveFieldMeta({
+            tag,
+            type: tag === 'input' ? (inp as HTMLInputElement).type : undefined,
+            autocomplete: inp.getAttribute('autocomplete') ?? undefined,
+            name: inp.name,
+            id: inp.id,
+            ariaLabel: inp.getAttribute('aria-label') ?? undefined,
+            placeholder: inp.getAttribute('placeholder') ?? undefined,
+          })
+        ) {
+          return; // Never record password, OTP, or card fields!
+        }
+        sendRecordedEvent({
+          kind: 'type',
+          selector: buildElementSelector(el),
+          text: redactSensitiveText(inp.value ?? ''),
+          url: window.location.href,
+          timestamp: Date.now(),
+        });
+      },
+      true
+    );
+
+    window.addEventListener(
+      'keydown',
+      (e) => {
+        if (!recorderActive || !e.isTrusted || e.key !== 'Enter') return;
+        const el = e.target as HTMLElement | null;
+        if (!el || el.closest(`#${RECORDER_ROOT_ID}`)) return;
+        const tag = el.tagName.toLowerCase();
+        if (tag !== 'input' && tag !== 'textarea') return;
+        const inp = el as HTMLInputElement | HTMLTextAreaElement;
+        if (
+          isSensitiveFieldMeta({
+            tag,
+            type: tag === 'input' ? (inp as HTMLInputElement).type : undefined,
+            name: inp.name,
+            id: inp.id,
+            placeholder: inp.getAttribute('placeholder') ?? undefined,
+          })
+        ) {
+          return;
+        }
+        sendRecordedEvent({
+          kind: 'type',
+          selector: buildElementSelector(el),
+          text: redactSensitiveText(inp.value ?? ''),
+          pressEnter: true,
+          url: window.location.href,
+          timestamp: Date.now(),
+        });
+      },
+      true
+    );
+
+    window.addEventListener(
+      'scroll',
+      () => {
+        if (!recorderActive) return;
+        if (recorderScrollTimer) clearTimeout(recorderScrollTimer);
+        recorderScrollTimer = setTimeout(() => {
+          const delta = Math.round(window.scrollY - recorderLastScrollY);
+          recorderLastScrollY = window.scrollY;
+          if (Math.abs(delta) < 120) return;
+          sendRecordedEvent({
+            kind: 'scroll',
+            direction: delta > 0 ? 'down' : 'up',
+            amount: Math.abs(delta),
+            url: window.location.href,
+            timestamp: Date.now(),
+          });
+        }, 420);
+      },
+      { passive: true }
+    );
+
     chrome.runtime.onMessage.addListener(
       (message: ContentScriptAction, _sender, sendResponse) => {
         if (!message || typeof message !== 'object' || !('type' in message)) return;
@@ -1511,6 +1883,10 @@ export default defineContentScript({
               return;
             case 'CS_SET_OVERLAY':
               setOverlay(message.active, message.statusText);
+              sendResponse({ ok: true } satisfies ContentScriptResponse);
+              return;
+            case 'CS_SET_RECORDER':
+              setRecorderUi(message.active);
               sendResponse({ ok: true } satisfies ContentScriptResponse);
               return;
             case 'CS_CLEAR_HIGHLIGHTS':

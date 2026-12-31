@@ -126,10 +126,45 @@ function extractCrossOriginSubframeInPage(): RawSubframeSnapshot | null {
     const sensitivePattern =
       /(password|passwd|pwd|passcode|pin|cvv|cvc|cc-number|cc-csc|card.?num|otp|sms.?code|verify.?code|captcha|token|secret|api.?key|密码|验证码|银行卡|安全码|支付密码)/i;
 
+    const isValidLuhn = (digits: string): boolean => {
+      if (!/^\d{13,19}$/.test(digits) || /^0+$/.test(digits)) return false;
+      let sum = 0;
+      let shouldDouble = false;
+      for (let i = digits.length - 1; i >= 0; i -= 1) {
+        let d = digits.charCodeAt(i) - 48;
+        if (shouldDouble) {
+          d *= 2;
+          if (d > 9) d -= 9;
+        }
+        sum += d;
+        shouldDouble = !shouldDouble;
+      }
+      return sum % 10 === 0;
+    };
+
+    const urlPrefixRe = /^(?:https?:\/\/|\/\/|\/)/i;
+    const urlIdSuffixRe =
+      /(?:[?&](?:(?:(?:item|goods|product|sku|spu|offer|order|trade|shop|store|seller|user|post|article|video|comment|msg|message|room|live|feed|note|thread|topic|detail|deal|listing|auction|track|trace|req|request|log|event|page)_?)?id|tid|pid|gid|sid|uid|mid|cid|vid|bid|fid|nid|oid|sku|spu|timestamp|ts|t|v|version|seed|nonce|cursor|offset)=|\/(?:items?|products?|goods|details?|offers?|orders?|p|dp|gp\/product|status(?:es)?|posts?|articles?|videos?|notes?|listings?|deals?|threads?|topics?|users?|u|shop|store|sku|spu)\/)$/i;
+
     const redactText = (input: string): string =>
       input
         .replace(/\b(?:sk|pk|rk|ak|ghp|gho|glpat|xoxb|xoxp)[-_][A-Za-z0-9_-]{12,}\b/g, '[REDACTED_KEY]')
-        .replace(/\b(?:\d[ -]?){13,19}\b/g, '[REDACTED_CARD]');
+        .replace(/\b\d(?:[ -]?\d){12,18}\b/g, (match, offset: number, fullText: string) => {
+          if (match.includes(' ') && match.includes('-')) return match;
+          if (offset > 0 && fullText[offset - 1] === '.') return match;
+          const digits = match.replace(/\D/g, '');
+          if (!isValidLuhn(digits)) return match;
+          if (/^\d{13,19}$/.test(match)) {
+            const minStart = Math.max(0, offset - 2048);
+            let start = offset;
+            while (start > minStart && !/[\s"'<>`()[\]{}]/.test(fullText[start - 1])) {
+              start -= 1;
+            }
+            const tokenBefore = fullText.slice(start, offset);
+            if (urlPrefixRe.test(tokenBefore) && urlIdSuffixRe.test(tokenBefore)) return match;
+          }
+          return '[REDACTED_CARD]';
+        });
 
     const isVisible = (el: HTMLElement): boolean => {
       const st = window.getComputedStyle(el);

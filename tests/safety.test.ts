@@ -6,7 +6,7 @@ import {
   isBlockedDomain,
   requiresApproval,
 } from '@/core/safety/classifier';
-import { isSensitiveFieldMeta, redactSensitiveText } from '@/core/safety/redact';
+import { isSensitiveFieldMeta, isValidLuhn, redactSensitiveText } from '@/core/safety/redact';
 import { MAX_STEPS_DEFAULT, normalizeMaxSteps } from '@/shared/presets';
 
 describe('Safety redaction', () => {
@@ -18,13 +18,49 @@ describe('Safety redaction', () => {
     expect(isSensitiveFieldMeta({ type: 'text', placeholder: '搜索商品' })).toBe(false);
   });
 
-  it('redacts API keys and credit card numbers from page text', () => {
-    const raw = 'Key sk-proj-abcdefghijklmnop123456 and card 4111-1111-1111-1111';
+  it('validates Luhn checksums accurately', () => {
+    expect(isValidLuhn('4111111111111111')).toBe(true); // Visa test card
+    expect(isValidLuhn('378282246310005')).toBe(true); // Amex 15-digit
+    expect(isValidLuhn('5500000000000004')).toBe(true); // Mastercard 16-digit
+    expect(isValidLuhn('1000000000009')).toBe(true); // 13-digit Luhn-valid number
+    expect(isValidLuhn('1023456789012')).toBe(false); // 13-digit non-Luhn item ID
+    expect(isValidLuhn('0000000000000')).toBe(false); // All zeros rejected
+    expect(isValidLuhn('123456789012')).toBe(false); // Too short (12 digits)
+  });
+
+  it('redacts API keys and valid credit card numbers from page text', () => {
+    const raw =
+      'Key sk-proj-abcdefghijklmnop123456, Visa 4111-1111-1111-1111, Amex 3782 822463 10005, raw 5500000000000004';
     const cleaned = redactSensitiveText(raw);
     expect(cleaned).not.toContain('sk-proj-');
     expect(cleaned).not.toContain('4111-1111');
+    expect(cleaned).not.toContain('3782 822463');
+    expect(cleaned).not.toContain('5500000000000004');
     expect(cleaned).toContain('[REDACTED_API_KEY]');
-    expect(cleaned).toContain('[REDACTED_CARD]');
+    expect(cleaned.match(/\[REDACTED_CARD\]/g)).toHaveLength(3);
+  });
+
+  it('does not redact non-Luhn numeric IDs, timestamps, or URL item IDs (even Luhn-valid ones)', () => {
+    const nonLuhnItemUrl = 'https://www.goofish.com/item?id=1023456789012';
+    const luhnCollidingItemUrl = 'https://www.goofish.com/item?id=1000000000009';
+    const luhnCollidingLongUrl = `https://www.goofish.com/item?spm=${'a'.repeat(320)}&id=1000000000009`;
+    const luhnCollidingRelativeUrl = '/item?id=1000000000009';
+    const luhnCollidingPathUrl = 'https://shop.example.com/item/1000000000009.html';
+    const nonLuhnOrder = '订单号 202612301443480001 时间戳 1735540000000';
+
+    expect(redactSensitiveText(nonLuhnItemUrl)).toBe(nonLuhnItemUrl);
+    expect(redactSensitiveText(luhnCollidingItemUrl)).toBe(luhnCollidingItemUrl);
+    expect(redactSensitiveText(luhnCollidingLongUrl)).toBe(luhnCollidingLongUrl);
+    expect(redactSensitiveText(luhnCollidingRelativeUrl)).toBe(luhnCollidingRelativeUrl);
+    expect(redactSensitiveText(luhnCollidingPathUrl)).toBe(luhnCollidingPathUrl);
+    expect(redactSensitiveText(nonLuhnOrder)).toBe(nonLuhnOrder);
+    expect(redactSensitiveText('0000000000000')).toBe('0000000000000');
+
+    // Still redact valid cards in non-ID URL query parameters
+    const sensitiveUrl = 'https://pay.example.com/submit?card=4111111111111111';
+    expect(redactSensitiveText(sensitiveUrl)).toBe(
+      'https://pay.example.com/submit?card=[REDACTED_CARD]'
+    );
   });
 });
 

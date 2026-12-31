@@ -1,3 +1,4 @@
+import type { RecordedEvent, RecorderStateSnapshot } from '@/core/recorder/generator';
 import type {
   ActivityLogEntry,
   AgentRunState,
@@ -38,6 +39,10 @@ export type BackgroundRequest =
   | { type: 'MCP_RELOAD' }
   | { type: 'REMOTE_GET_STATUS' }
   | { type: 'REMOTE_RECONNECT' }
+  | { type: 'RECORDER_START'; tabId?: number }
+  | { type: 'RECORDER_STOP' }
+  | { type: 'RECORDER_GET_STATE' }
+  | { type: 'RECORDER_CLEAR' }
   | { type: 'SCHEDULE_SYNC' }
   | { type: 'SCHEDULE_RUN_NOW'; taskId: string }
   | { type: 'ACTIVITY_GET_LOGS' }
@@ -47,7 +52,8 @@ export type BackgroundEvent =
   | { type: 'AGENT_STATE_UPDATE'; state: AgentRunState }
   | { type: 'ACTIVITY_LOGS_UPDATE'; logs: ActivityLogEntry[] }
   | { type: 'SESSIONS_UPDATE'; sessions: SessionSummary[] }
-  | { type: 'REMOTE_STATUS_UPDATE'; status: RemoteControlStatus };
+  | { type: 'REMOTE_STATUS_UPDATE'; status: RemoteControlStatus }
+  | { type: 'RECORDER_STATE_UPDATE'; recorder: RecorderStateSnapshot };
 
 export type VirtualCursorEffect = 'move' | 'click' | 'type' | 'scroll_up' | 'scroll_down';
 
@@ -55,6 +61,7 @@ export type ContentScriptAction =
   | { type: 'CS_PING' }
   | { type: 'CS_GET_SNAPSHOT'; highlight: boolean }
   | { type: 'CS_SET_OVERLAY'; active: boolean; statusText?: string }
+  | { type: 'CS_SET_RECORDER'; active: boolean }
   | { type: 'CS_CLEAR_HIGHLIGHTS' }
   | {
       type: 'CS_CURSOR_MOVE';
@@ -87,7 +94,15 @@ export type ContentScriptResponse =
     }
   | { ok: false; error: string };
 
-export type ContentToBackgroundMessage = {
-  type: 'CS_USER_INTERRUPT';
-  reason: string;
-};
+export type ContentToBackgroundMessage =
+  | {
+      type: 'CS_USER_INTERRUPT';
+      reason: string;
+    }
+  | {
+      type: 'CS_RECORDER_EVENT';
+      event: RecordedEvent;
+    }
+  | {
+      type: 'CS_RECORDER_STOP_REQUEST';
+    };

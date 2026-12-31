@@ -16,6 +16,8 @@ export interface BatchStep {
   action:
     | 'open_tab'
     | 'navigate'
+    | 'switch_tab'
+    | 'close_tab'
     | 'click'
     | 'type'
     | 'scroll'
@@ -24,9 +26,11 @@ export interface BatchStep {
     | 'extract';
   label?: string;
   url?: string;
+  tab_id?: number;
   selector?: string;
   element_id?: number;
   text?: string;
+  in_iframes?: boolean;
   clear_first?: boolean;
   press_enter?: boolean;
   direction?: 'down' | 'up' | 'top' | 'bottom';
@@ -41,6 +45,31 @@ export interface BatchStep {
   if_text_contains?: string;
   if_text_not_contains?: string;
   optional?: boolean;
+}
+
+export type BatchJitterSpec = number | [number, number];
+
+/**
+ * Computes a bounded human-like pause (ms) between consecutive executed batch steps.
+ */
+export function computeBatchJitterMs(
+  jitter: BatchJitterSpec | undefined,
+  randomFn: () => number = Math.random
+): number {
+  if (jitter === undefined) return 0;
+  if (typeof jitter === 'number') {
+    if (!Number.isFinite(jitter) || jitter <= 0) return 0;
+    const capped = Math.min(3000, Math.round(jitter));
+    const min = Math.round(capped * 0.55);
+    return Math.round(min + randomFn() * (capped - min));
+  }
+  if (Array.isArray(jitter) && jitter.length >= 2) {
+    const lo = Math.max(0, Math.min(3000, Math.round(Number(jitter[0]) || 0)));
+    const hi = Math.max(lo, Math.min(3000, Math.round(Number(jitter[1]) || lo)));
+    if (hi <= 0) return 0;
+    return Math.round(lo + randomFn() * (hi - lo));
+  }
+  return 0;
 }
 
 export interface BatchStepOutcome {
@@ -282,13 +311,15 @@ export interface BatchExecutionContext {
   signal?: AbortSignal;
   onActiveTabChanged?: (tabId: number, url?: string, title?: string) => void;
   onTabGroupChanged?: (groupId: number | null) => void;
+  onBeforeCloseTab?: (tabId: number) => void;
   onSnapshotUpdated?: (snapshot: PageSnapshot) => void;
 }
 
 export async function runDeterministicBatch(
   steps: BatchStep[],
   ctx: BatchExecutionContext,
-  stopOnError = true
+  stopOnError = true,
+  jitterMs?: BatchJitterSpec
 ): Promise<BatchRunResult> {
   if (!Array.isArray(steps) || steps.length === 0) {
     throw new Error('run_batch 需要至少 1 个动作步骤');
@@ -303,6 +334,7 @@ export async function runDeterministicBatch(
   const outcomes: BatchStepOutcome[] = [];
   let finalData: unknown = undefined;
   let finalState: string | undefined = undefined;
+  let executedAnyStep = false;
   const { safety } = ctx.settings;
 
   const ensureGroup = async (tid: number) => {
@@ -318,7 +350,9 @@ export async function runDeterministicBatch(
       return { pass: true };
     }
     const res = await chrome.scripting.executeScript({
-      target: { tabId: activeTabId },
+      target: step.in_iframes
+        ? { tabId: activeTabId, allFrames: true }
+        : { tabId: activeTabId },
       world: 'ISOLATED',
       func: probePageConditionInPage,
       args: [
@@ -329,23 +363,30 @@ export async function runDeterministicBatch(
         },
       ],
     });
-    const probe = res[0]?.result as
-      | {
-          selectorExists: boolean;
-          textContainsMatched: boolean;
-          textNotContainsMatched: boolean;
-        }
-      | undefined;
-    if (!probe) {
+    const probes = res
+      .map((r) => r.result as
+        | {
+            selectorExists: boolean;
+            textContainsMatched: boolean;
+            textNotContainsMatched: boolean;
+          }
+        | undefined)
+      .filter((p): p is NonNullable<typeof p> => Boolean(p));
+
+    if (probes.length === 0) {
       return { pass: false, reason: '无法读取页面条件状态' };
     }
-    if (step.if_selector_exists && !probe.selectorExists) {
+    const anySelectorExists = probes.some((p) => p.selectorExists);
+    const anyTextContains = probes.some((p) => p.textContainsMatched);
+    const allTextNotContains = probes.every((p) => p.textNotContainsMatched);
+
+    if (step.if_selector_exists && !anySelectorExists) {
       return { pass: false, reason: `条件未满足：元素 ${step.if_selector_exists} 不存在` };
     }
-    if (step.if_text_contains && !probe.textContainsMatched) {
+    if (step.if_text_contains && !anyTextContains) {
       return { pass: false, reason: `条件未满足：页面不包含文本「${step.if_text_contains}」` };
     }
-    if (step.if_text_not_contains && !probe.textNotContainsMatched) {
+    if (step.if_text_not_contains && !allTextNotContains) {
       return { pass: false, reason: `条件未满足：页面已包含排除文本「${step.if_text_not_contains}」` };
     }
     return { pass: true };
@@ -384,6 +425,18 @@ export async function runDeterministicBatch(
         });
         continue;
       }
+
+      // Natural randomized inter-step pacing when jitter_ms is configured
+      if (executedAnyStep && jitterMs !== undefined) {
+        const pause = computeBatchJitterMs(jitterMs);
+        if (pause > 0) {
+          await new Promise((r) => setTimeout(r, pause));
+          if (ctx.signal?.aborted) {
+            throw new Error('批量动作已被用户中止');
+          }
+        }
+      }
+      executedAnyStep = true;
 
       switch (step.action) {
         case 'open_tab': {
@@ -438,6 +491,64 @@ export async function runDeterministicBatch(
           break;
         }
 
+        case 'switch_tab': {
+          const targetId = Number(step.tab_id);
+          if (!Number.isFinite(targetId)) {
+            throw new Error('switch_tab 需要有效的 tab_id');
+          }
+          const targetTab = await chrome.tabs.get(targetId).catch(() => null);
+          if (!targetTab) throw new Error(`找不到标签页 ${targetId}`);
+          if (targetTab.url && isBlockedDomain(targetTab.url, safety.blockedDomains)) {
+            throw new Error(`安全黑名单已阻止切换至受限域名：${targetTab.url}`);
+          }
+          await chrome.tabs.update(targetId, { active: true });
+          activeTabId = targetId;
+          ctx.onActiveTabChanged?.(activeTabId, targetTab.url, targetTab.title);
+          outcomes.push({
+            index: i,
+            action: step.action,
+            label: step.label,
+            status: 'ok',
+            durationMs: Date.now() - stepStart,
+            summary: `已切换至标签页「${targetTab.title ?? targetId}」`,
+          });
+          break;
+        }
+
+        case 'close_tab': {
+          const targetId =
+            step.tab_id !== undefined && Number.isFinite(Number(step.tab_id))
+              ? Number(step.tab_id)
+              : activeTabId;
+          const windowTabs = await chrome.tabs.query({ currentWindow: true });
+          if (windowTabs.length <= 1) {
+            throw new Error('当前窗口仅剩最后一个标签页，无法关闭');
+          }
+          ctx.onBeforeCloseTab?.(targetId);
+          await chrome.tabs.remove(targetId);
+          if (targetId === activeTabId) {
+            const remaining = await chrome.tabs.query({ currentWindow: true });
+            const nextTab =
+              remaining.find((t) => tabGroupId !== null && t.groupId === tabGroupId) ??
+              remaining.find((t) => t.active) ??
+              remaining[0];
+            if (nextTab?.id !== undefined) {
+              activeTabId = nextTab.id;
+              await chrome.tabs.update(nextTab.id, { active: true }).catch(() => {});
+              ctx.onActiveTabChanged?.(nextTab.id, nextTab.url, nextTab.title);
+            }
+          }
+          outcomes.push({
+            index: i,
+            action: step.action,
+            label: step.label,
+            status: 'ok',
+            durationMs: Date.now() - stepStart,
+            summary: `已关闭标签页 ${targetId}`,
+          });
+          break;
+        }
+
         case 'click': {
           const tab = await chrome.tabs.get(activeTabId).catch(() => null);
           if (!tab?.url || isBlockedDomain(tab.url, safety.blockedDomains)) {
@@ -452,18 +563,24 @@ export async function runDeterministicBatch(
             if (!res.ok) throw new Error(res.error);
             summary = res.message ?? `已点击元素 [${step.element_id}]`;
           } else if (step.selector || step.text) {
-            // Inspect first to enforce high-risk click guard inside unattended batches
-            const inspect = await chrome.scripting.executeScript({
-              target: { tabId: activeTabId },
+            // Inspect first across main frame (or allFrames when in_iframes=true) to enforce high-risk click guard
+            const inspectResults = await chrome.scripting.executeScript({
+              target: step.in_iframes
+                ? { tabId: activeTabId, allFrames: true }
+                : { tabId: activeTabId },
               world: 'ISOLATED',
               func: inspectOrActBySelectorInPage,
               args: [{ mode: 'inspect_click', selector: step.selector, matchText: step.text }],
             });
-            const info = inspect[0]?.result as
+            const matched = inspectResults.find(
+              (r) => (r.result as { ok?: boolean } | undefined)?.ok
+            );
+            const info = matched?.result as
               | { ok: boolean; tag?: string; text?: string; error?: string }
               | undefined;
-            if (!info?.ok) {
-              throw new Error(info?.error ?? '未找到要点击的元素');
+            if (!matched || !info?.ok) {
+              const firstErr = (inspectResults[0]?.result as { error?: string } | undefined)?.error;
+              throw new Error(firstErr ?? '未找到要点击的元素');
             }
             const risk = assessToolRisk(
               'click_element',
@@ -484,7 +601,7 @@ export async function runDeterministicBatch(
             }
 
             const clicked = await chrome.scripting.executeScript({
-              target: { tabId: activeTabId },
+              target: { tabId: activeTabId, frameIds: [matched.frameId] },
               world: 'ISOLATED',
               func: inspectOrActBySelectorInPage,
               args: [{ mode: 'click', selector: step.selector, matchText: step.text }],
@@ -495,7 +612,9 @@ export async function runDeterministicBatch(
             if (!clickRes?.ok) {
               throw new Error(clickRes?.error ?? '点击失败');
             }
-            summary = clickRes.message ?? `已点击 ${step.selector ?? step.text}`;
+            summary = `${clickRes.message ?? `已点击 ${step.selector ?? step.text}`}${
+              matched.frameId !== 0 ? `（iframe #${matched.frameId}）` : ''
+            }`;
           } else {
             throw new Error('click 步骤需要提供 selector、text 或 element_id');
           }

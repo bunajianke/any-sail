@@ -2,9 +2,9 @@
 
 # AnySail
 
-**开源、自带任意 AI 模型的 Chrome 侧边栏浏览器助手**
+**开源、自带任意 AI 模型的 Chrome 侧边栏助手与真实浏览器 MCP Server**
 
-支持 API Key、Ollama 或本机 CLI 登录态直连，在真实浏览器会话中以极速、隐私优先、全程可控的方式完成跨页调研、填表与自动化工作流。
+既可以通过 API Key、中转站、Ollama 或本机 CLI 登录态在侧边栏直接驱动浏览器，也可以一键暴露为标准 **MCP Server**（20 个工具、多 Chrome 实例路由、批量动作脚本与白名单结构化提取），让 Codex、Claude Code、Cursor、Antigravity 等外部 AI 安全接管你当前已登录的真实 Chrome。
 
 [English](./README.md) | [简体中文](./README.zh-CN.md) | [隐私政策](./PRIVACY.md) | [评测基准](./docs/BENCHMARK.md) | [演进规划](./docs/PLAN.md)
 
@@ -14,42 +14,26 @@
 
 ## 核心特性
 
-### 1. 任意 AI 接入（API Key、本机 CLI、离线模型）
-- **三套原生协议与 SSE 流式输出**：原生支持 OpenAI 兼容、Anthropic Messages（`/v1/messages`）与 Google Gemini（`:streamGenerateContent`），支持 Tool Calling、打字机实时流式输出与多模态识图。
-- **14 个全球模型预设**：覆盖 OpenAI、Anthropic Claude、Google Gemini、xAI Grok、DeepSeek、Qwen、Kimi、Zhipu GLM、OpenRouter、SiliconFlow、Ollama、Codex CLI（本地）、Gemini CLI（本地）以及自定义 OpenAI 兼容网关。
-- **常驻热连接本地桥接（`bridge/`）**：仅监听 `127.0.0.1:4319`，严格校验 `chrome-extension://` Origin 与持久化 Bearer Token（`~/.anysail/bridge.json`），默认常驻 `codex app-server` 热连接（单轮提速 4 到 5 倍）并在老版本自动回退 `codex exec`。
-- **侧边栏一键切模型与思考深度**：无需离开侧边栏，即可实时拉取 `/v1/models` 切换模型、输入自定义 Model ID，并调节推理档位（低、中、高）。
-- **8 语言自助搭建提示词**：内置一键复制的本地 AI 引导提示词，不懂配置时直接发给本地 AI 助手即可自动搭好桥接。
+### 1. 外部 AI 接管（AnySail Browser MCP Server）
+- **20 个标准 stdio MCP 工具（`anysail-bridge mcp` 或 `pnpm mcp`）**：通过严格绑定 `127.0.0.1` 且带持久化 Token 鉴权的本地桥接，让任意外部 AI 直接操控真实 Chrome，完整复用 AnySail 的所有安全护栏。
+- **批量确定性动作序列（`browser_run_batch`）**：单次往返在扩展本地连跑 1 到 30 步动作（`open_tab`、`navigate`、`switch_tab`、`close_tab`、`click`、`type`、`scroll`、`wait`、`get_state`、`extract`），支持最小条件分支（`if_selector_exists`、`if_text_contains`、`if_text_not_contains`、`optional`）、跨源 `iframe` 点击（`in_iframes: true`）、拟人随机步间停顿（`jitter_ms`），出错立刻停在失败步并清晰汇报。
+- **白名单结构化页面提取（`browser_eval_extract`）**：支持 100% 不受网站 CSP 限制的声明式 CSS `schema` 提取（`ISOLATED` 世界）以及带超时保护的自定义 JS `script` 提取（`MAIN` 世界）；强制具备默认关闭开关、域名白名单、黑名单优先拦截、4–256 KB 大小上限与递归敏感字段脱敏。
+- **视口截屏与按需网络抓包（`browser_screenshot`、`browser_capture_network`）**：截屏直接以标准 MCP 图像块返回；网络抓包仅在调用期间临时附着 CDP 捕获首个匹配接口响应，随后立刻自动断开 `chrome.debugger`，零常驻风控面。
+- **多套 Chrome 实例并行路由**：在「设置 -> 工作流与自动化」为每套 Chrome 命名（如 `daily`、`work`），可同时连接同一桥接互不顶号，所有 MCP 工具均支持通过 `profile` 参数精准路由。
+- **操作录制一键生成 Batch JSON**：点击「开始录制当前网页」，像平时一样演示点击、输入、滚动并可「框选提取卡片」，自动生成可直接交给 `browser_run_batch` 复用的脚本 JSON（自动跳过密码与验证码输入）。
+- **低门槛一键配对**：桥接启动自动写入并打印单行配对码 `anysail-pair://v1/...`，扩展支持一键粘贴配对；内置多语言「复制给本机 AI 自动装好并配对」提示词，免去手工敲命令。
 
-### 2. 高速浏览器执行内核
-- **并行多标签引擎（`open_tabs`、`read_tabs`、`close_tabs`）**：单轮并发打开最多 6 个标签页（同域名自动加 `260ms–440ms` 随机微错峰防风控限流）、后台并发直读多个标签页（实测 5 页仅 11ms）、毫秒级批量清理冗余标签页。
-- **Shadow DOM 与同源 `iframe` 穿透**：递归扫描并操作开放式 Shadow DOM 与同源 `iframe` 内的按钮、输入框与正文，坐标自动映射至顶层视口。
-- **自适应按需识图**：默认纯 DOM 极速运行；遇到交互失败或 Canvas 等稀疏 DOM 页面时，自动为识图模型补拍一张带编号角标的视口截图。
-- **可选原生 CDP 键鼠引擎**：按需申请 `debugger` 可选权限，派发受信任原生键鼠与坐标点击（`click_at`），结束后自动断开。
-- **单一蓝色 `AnySail` 标签组与无损压缩**：同一窗口的自动化标签页统一收纳在一个蓝色分组中，长链路任务始终牢记原始目标。
+### 2. 高速浏览器执行内核与跨源 `iframe` 控制
+- **跨源 `iframe` 读取与直接操作**：通过 `chrome.scripting.executeScript({ allFrames: true })` 读取跨源登录、扫码、支付弹窗内的文案与按钮（含非语义化 `<div style="cursor:pointer">` 按钮），在子帧内就地脱敏，并支持直接 `click_element` / `type_text` / `select_option`。
+- **默认精简页面状态（省约 70% Token）**：`get_page_state` 默认仅返回可视区交互元素，把跨源弹窗置顶展示，自动折叠重复分类导航栏并保留关键控件，剥离追踪参数并截断文本；需要全量数据时传 `full: true` 一键展开。
+- **虚拟鼠标、原生 CDP 滚轮与 Muse 风格悬浮控制岛**：Shadow DOM 隔离的平滑滑行虚拟鼠标与点击波纹，补齐完整 `PointerEvent` + `MouseEvent` 序列；CDP 模式支持缓动分段移动与原生 `mouseWheel` 滚轮，自动识别弹窗与 SPA 内部局部滚动容器；页面状态栏采用底部居中暗色磨砂悬浮岛，支持一键切换顶部或底部显示。
+- **并行多标签与按需懒分组**：`open_tabs` 并发开页（同域名自动加 `260ms–440ms` 微错峰防限流），仅将本任务新建或实际交互的标签页收纳到唯一蓝色 `AnySail` 分组，绝不把无关的现有标签页拉进组。
+- **自主模式失败收敛与无损续跑**：同类动作连续失败 2 次自动收敛停步汇报，检测无效果重复点击，限制单次任务新建标签页上限；支持 5–500 步或「无限制」模式；暂停后点击「继续执行」保留原始目标与完整上下文无缝衔接。
 
-### 3. 工作流、参数化 Skill 与本地 MCP 生态
-- **参数化快捷指令与 JSON 分享包**：支持 `{{变量名}}` 与 `{{变量名=默认值}}` 模板槽位，执行时在侧边栏弹出玻璃填槽表单；支持 AI 一键将历史操作提炼为参数化 Skill，并支持 JSON 导入导出分享。
-- **本地 MCP 桥接（Model Context Protocol）**：通过 `~/.anysail/mcp.json` 加载任意标准 stdio MCP 服务（Obsidian 笔记、本地文件系统、SQLite、Git 等），支持热重载并自动区分只读（低风险）与写入（高风险需审批）工具。
-- **定时后台巡检（`chrome.alarms`）**：把任意快捷指令或自定义提示词设为每 15 分钟至 24 小时自动后台巡检，完成后弹出 Chrome 桌面通知并记录摘要。
-
-### 4. 安全护栏与 Apple 液态玻璃体验
-- **本地强脱敏与分级审批**：发送前自动屏蔽密码、银行卡、验证码与常见 API Key；支付、下单、删除、表单提交与写入类 MCP 操作强制弹出确认卡片，支持域名黑名单与本地审计日志导出。
-- **随时一键接管**：按 `Esc`、直接点击网页、点停止按钮或将标签页拖出 `AnySail` 分组均可瞬间收回控制权。
-- **浅色与暗黑液态玻璃视觉**：支持跟随系统、浅色、深色实时联动，完整渲染 GFM 表格与浏览器等价链接跳转，提供纯图标复制、重试、导出 Markdown 按钮，内置 8 种主流语言并支持 AI 实时生成任意语言翻译包。
-
----
-
-## 端到端 Benchmark 实测成绩
-
-在隔离 Chromium 真实环境下完成全套评测（详情见 [docs/BENCHMARK.md](./docs/BENCHMARK.md)）：
-
-| 评测项 | 结果 | 实测表现 |
-| --- | :---: | --- |
-| **Benchmark A**（3 仓库跨页横评、文档提取、自动关页与二轮追问） | **满分通过** | 第一轮 **61.2 秒**（5 轮 / 7 次工具），第二轮 **33.2 秒** |
-| **Benchmark B**（表单澄清、6 项 DOM 填写、拒交收敛） | **满分通过** | **31.0 秒**（4 轮），6/6 字段真实 DOM 核验全部准确 |
-| **Benchmark C**（`Esc` 急停、点击接管、移出分组释放、`1password.com` 黑名单） | **4/4 全通过** | 实时中断与 `outcome="blocked"` 审计记录验证通过 |
-| **Shadow DOM 与同源 `iframe` 回归测试** | **通过** | 输入、点击与正文穿透全部通过 |
+### 3. 任意 AI 模型接入与工作流生态
+- **三套原生流式协议与 14 个全球预设**：OpenAI 兼容（含 OneAPI / NewAPI 等中转站）、Anthropic Messages、Google Gemini、Ollama、本机 Codex CLI（常驻 `codex app-server` 热连接）与 Gemini CLI。
+- **参数化 Skill、本地 MCP 客户端（`~/.anysail/mcp.json`）与 `chrome.alarms` 定时后台巡检**。
+- **浅色与暗黑 Apple 液态玻璃主题**：支持 8 种内置语言与 AI 实时生成任意语言翻译包。
 
 ---
 
@@ -57,18 +41,31 @@
 
 ```bash
 pnpm install
-pnpm build       # 构建 Chrome MV3 扩展至 .output/chrome-mv3
-pnpm zip         # 打包 Chrome / Edge 商店提交用 zip
-pnpm dev         # 开发热更新模式
-pnpm bridge      # 可选：启动本机 CLI 与 MCP 桥接服务（127.0.0.1:4319）
-pnpm typecheck   # TypeScript 类型检查
-pnpm test        # 运行全部 39 项单元测试与真实 stdio MCP 联调测试
+pnpm build         # 构建 Chrome MV3 扩展至 .output/chrome-mv3
+pnpm build:bridge  # 打包独立无依赖 Node 18+ CLI 至 .output/bridge
+pnpm zip           # 打包 Chrome / Edge 商店安装包
+pnpm bridge        # 启动本地桥接（127.0.0.1:4319，自动输出单行配对码）
+pnpm mcp           # 启动标准 stdio MCP Server（或直接运行 anysail-bridge mcp）
+pnpm typecheck     # TypeScript 类型检查
+pnpm test          # 运行全部 Vitest 单元测试与集成测试
 ```
 
 ### 在 Chrome / Edge 中加载
 1. 打开 `chrome://extensions`（或 `edge://extensions`），开启右上角「开发者模式」。
-2. 点击「加载已解压的扩展程序」，选择 `.output/chrome-mv3`（或直接从 [GitHub Releases](https://github.com/bunajianke/any-sail/releases) 下载打包好的扩展）。
-3. 点击工具栏 **AnySail** 图标（或按 `Alt + Shift + S`）打开侧边栏，前往设置页配置任意 AI 模型即可使用。
+2. 点击「加载已解压的扩展程序」，选择 `.output/chrome-mv3`（或从 [GitHub Releases](https://github.com/bunajianke/any-sail/releases) 下载打包好的 zip）。
+3. 点击工具栏 **AnySail** 图标（或按 `Alt + Shift + S`），在设置页配置任意模型，或前往「工作流与自动化」开启外部 AI 接管与一键配对。
+
+### 外部 AI 接入 MCP 配置示例
+```json
+{
+  "mcpServers": {
+    "anysail-browser": {
+      "command": "node",
+      "args": ["/你的路径/any-sail/bin/anysail-bridge.mjs", "mcp"]
+    }
+  }
+}
+```
 
 ---
 

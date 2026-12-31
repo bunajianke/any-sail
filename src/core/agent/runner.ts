@@ -1,8 +1,10 @@
 import {
   runDeterministicBatch,
+  type BatchJitterSpec,
   type BatchStep,
 } from '@/core/browser/batch';
 import {
+  cdpCaptureNetworkResponse,
   cdpClickAt,
   cdpInsertText,
   cdpPressKey,
@@ -14,6 +16,11 @@ import {
   executePageExtraction,
   type ExtractSchema,
 } from '@/core/browser/extractor';
+import {
+  isDomainAllowedForScript,
+  normalizeScriptMaxBytes,
+  sanitizeExtractedResult,
+} from '@/core/safety/script-policy';
 import {
   captureTabScreenshot,
   computeSameDomainStaggerDelays,
@@ -2138,12 +2145,114 @@ export class AgentRunner {
         };
       }
 
+      case 'screenshot': {
+        const targetTabId =
+          args.tab_id !== undefined && Number.isFinite(Number(args.tab_id))
+            ? Number(args.tab_id)
+            : tabId;
+        const tab = await chrome.tabs.get(targetTabId).catch(() => null);
+        if (!tab || tab.windowId === undefined) {
+          throw new Error('找不到要截屏的目标标签页');
+        }
+        if (tab.url && isBlockedDomain(tab.url, safety.blockedDomains)) {
+          throw new Error(`安全策略已阻止在受限页面截屏：${tab.url}`);
+        }
+        if (!tab.active) {
+          await chrome.tabs.update(targetTabId, { active: true });
+          await new Promise((r) => setTimeout(r, 120));
+        }
+        const quality = Math.min(90, Math.max(30, Math.round(Number(args.quality ?? 65))));
+        const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
+          format: 'jpeg',
+          quality,
+        });
+        const prefix = 'data:image/jpeg;base64,';
+        const dataBase64 = dataUrl.startsWith(prefix) ? dataUrl.slice(prefix.length) : dataUrl;
+        const approxBytes = Math.round((dataBase64.length * 3) / 4);
+        return {
+          summary: `已截取当前视口截图（JPEG ${Math.round(approxBytes / 1024)} KB）`,
+          payload: JSON.stringify({
+            ok: true,
+            kind: 'screenshot',
+            mimeType: 'image/jpeg',
+            dataBase64,
+            bytes: approxBytes,
+            url: tab.url ?? '',
+            title: tab.title ?? '',
+          }),
+          screenshot: dataUrl,
+        };
+      }
+
+      case 'capture_network': {
+        const latestSettings = this.currentSettings ?? (await loadSettings());
+        if (!latestSettings.scriptExecution.enabled) {
+          throw new Error(
+            '按需网络捕获复用「页面结构化脚本提取」白名单策略，请先在设置页开启并添加允许域名。'
+          );
+        }
+        const targetTabId =
+          args.tab_id !== undefined && Number.isFinite(Number(args.tab_id))
+            ? Number(args.tab_id)
+            : tabId;
+        const tab = await chrome.tabs.get(targetTabId).catch(() => null);
+        const navUrl = typeof args.navigate_url === 'string' ? args.navigate_url.trim() : undefined;
+        const checkUrl = navUrl || tab?.url || '';
+        const domainCheck = isDomainAllowedForScript(
+          checkUrl,
+          latestSettings.scriptExecution.allowedDomains,
+          latestSettings.safety.blockedDomains
+        );
+        if (!domainCheck.allowed) {
+          throw new Error(domainCheck.reason);
+        }
+        const urlPattern = String(args.url_pattern ?? '').trim();
+        const timeoutMs =
+          typeof args.timeout_ms === 'number' ? args.timeout_ms : 8000;
+        const captured = await cdpCaptureNetworkResponse(targetTabId, {
+          urlPattern,
+          navigateUrl: navUrl,
+          timeoutMs,
+          signal,
+        });
+        const maxBytes = normalizeScriptMaxBytes(
+          typeof args.max_bytes === 'number'
+            ? Math.min(args.max_bytes, latestSettings.scriptExecution.maxResultBytes)
+            : latestSettings.scriptExecution.maxResultBytes,
+          latestSettings.scriptExecution.maxResultBytes
+        );
+        const sanitized = sanitizeExtractedResult(captured.body, maxBytes);
+        return {
+          summary: `已按需捕获接口响应（HTTP ${captured.status}, ${sanitized.bytes}B）`,
+          payload: JSON.stringify(
+            {
+              ok: true,
+              url: captured.url,
+              status: captured.status,
+              mimeType: captured.mimeType,
+              matchedDomain: domainCheck.matchedDomain,
+              data: sanitized.data,
+              truncated: sanitized.truncated,
+              bytes: sanitized.bytes,
+              maxBytes: sanitized.maxBytes,
+              redactedCount: sanitized.redactedCount,
+            },
+            null,
+            2
+          ),
+        };
+      }
+
       case 'run_batch': {
         const latestSettings = this.currentSettings ?? (await loadSettings());
         const steps = Array.isArray(args.steps)
           ? (args.steps as BatchStep[])
           : [];
         const stopOnError = args.stop_on_error !== false;
+        const jitterMs =
+          typeof args.jitter_ms === 'number' || Array.isArray(args.jitter_ms)
+            ? (args.jitter_ms as BatchJitterSpec)
+            : undefined;
         const batchRes = await runDeterministicBatch(
           steps,
           {
@@ -2162,13 +2271,19 @@ export class AgentRunner {
                 this.groupedTabIds.add(this.state.activeTabId);
               }
             },
+            onBeforeCloseTab: (closingId) => {
+              this.closingTabIds.add(closingId);
+              this.groupedTabIds.delete(closingId);
+              setTimeout(() => this.closingTabIds.delete(closingId), 1500);
+            },
             onSnapshotUpdated: (snap) => {
               this.latestSnapshot = snap;
               this.state.activeTabUrl = snap.url;
               this.state.activeTabTitle = snap.title;
             },
           },
-          stopOnError
+          stopOnError,
+          jitterMs
         );
         const okCount = batchRes.steps.filter((s) => s.status === 'ok').length;
         const skippedCount = batchRes.steps.filter((s) => s.status === 'skipped').length;

@@ -31,6 +31,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { SAMPLE_MCP_CONFIG_JSON, type McpDiscoveryResult } from '@/core/mcp/client';
+import type { RecorderStateSnapshot } from '@/core/recorder/generator';
 import { buildMcpServerConfigSnippet } from '@/core/remote/client';
 import {
   normalizeAllowedDomainEntry,
@@ -144,6 +145,8 @@ export default function App() {
   const [pairError, setPairError] = useState<string | null>(null);
   const [scriptDomainsText, setScriptDomainsText] = useState('');
   const [scriptMaxKbText, setScriptMaxKbText] = useState('64');
+  const [recorderState, setRecorderState] = useState<RecorderStateSnapshot | null>(null);
+  const [recorderCopied, setRecorderCopied] = useState(false);
   const [runningScheduleId, setRunningScheduleId] = useState<string | null>(null);
   const skillImportInputRef = useRef<HTMLInputElement>(null);
   const [showKey, setShowKey] = useState(false);
@@ -281,15 +284,28 @@ export default function App() {
         });
       }
     };
-    const onBgEvent = (msg: { type?: string; status?: RemoteControlStatus }) => {
+    const onBgEvent = (msg: {
+      type?: string;
+      status?: RemoteControlStatus;
+      recorder?: RecorderStateSnapshot;
+    }) => {
       if (msg?.type === 'REMOTE_STATUS_UPDATE' && msg.status) {
         setRemoteStatus(msg.status);
+      }
+      if (msg?.type === 'RECORDER_STATE_UPDATE' && msg.recorder) {
+        setRecorderState(msg.recorder);
       }
     };
     void chrome.runtime
       .sendMessage({ type: 'REMOTE_GET_STATUS' } satisfies BackgroundRequest)
       .then((res: { ok?: boolean; status?: RemoteControlStatus }) => {
         if (res?.ok && res.status) setRemoteStatus(res.status);
+      })
+      .catch(() => {});
+    void chrome.runtime
+      .sendMessage({ type: 'RECORDER_GET_STATE' } satisfies BackgroundRequest)
+      .then((res: { ok?: boolean; recorder?: RecorderStateSnapshot }) => {
+        if (res?.ok && res.recorder) setRecorderState(res.recorder);
       })
       .catch(() => {});
     window.addEventListener('scroll', onScroll, { passive: true });
@@ -662,6 +678,63 @@ export default function App() {
       setRemoteSnippetCopied(true);
       flashSaved('已复制 MCP Server 配置');
       setTimeout(() => setRemoteSnippetCopied(false), 2000);
+    } catch {
+      // Ignore
+    }
+  }
+
+  async function handleStartRecorder() {
+    try {
+      const res = (await chrome.runtime.sendMessage({
+        type: 'RECORDER_START',
+      } satisfies BackgroundRequest)) as {
+        ok?: boolean;
+        recorder?: RecorderStateSnapshot;
+        error?: string;
+      };
+      if (res?.ok && res.recorder) {
+        setRecorderState(res.recorder);
+        flashSaved('已开始录制，请在目标网页正常操作');
+      } else {
+        flashSaved(res?.error || '无法开始录制');
+      }
+    } catch (err) {
+      flashSaved(err instanceof Error ? err.message : '无法开始录制');
+    }
+  }
+
+  async function handleStopRecorder() {
+    try {
+      const res = (await chrome.runtime.sendMessage({
+        type: 'RECORDER_STOP',
+      } satisfies BackgroundRequest)) as { ok?: boolean; recorder?: RecorderStateSnapshot };
+      if (res?.recorder) setRecorderState(res.recorder);
+      flashSaved('已完成录制');
+    } catch {
+      // Ignore
+    }
+  }
+
+  async function handleClearRecorder() {
+    try {
+      const res = (await chrome.runtime.sendMessage({
+        type: 'RECORDER_CLEAR',
+      } satisfies BackgroundRequest)) as { ok?: boolean; recorder?: RecorderStateSnapshot };
+      if (res?.recorder) setRecorderState(res.recorder);
+    } catch {
+      // Ignore
+    }
+  }
+
+  async function handleCopyRecordedBatch() {
+    if (!recorderState) return;
+    try {
+      await navigator.clipboard.writeText(
+        JSON.stringify(recorderState.batchPayload, null, 2)
+      );
+      setRecorderCopied(true);
+      flashSaved('已复制 browser_run_batch 脚本 JSON');
+      setTimeout(() => setRecorderCopied(false), 2000);
     } catch {
       // Ignore
     }
@@ -1465,7 +1538,45 @@ export default function App() {
                 )}
               </div>
 
-              <div className="grid gap-3 sm:grid-cols-2">
+              <div className="grid gap-3 sm:grid-cols-3">
+                <div className="space-y-1">
+                  <label className="text-[11px] font-medium text-[var(--text-2)]">
+                    Chrome 实例名称（多开路由用）
+                  </label>
+                  <input
+                    type="text"
+                    value={settings.remoteControl.profileName ?? 'default'}
+                    onChange={(e) => {
+                      const base = settingsRef.current ?? settings;
+                      updateSettingsState({
+                        ...base,
+                        remoteControl: {
+                          ...base.remoteControl,
+                          profileName: e.target.value,
+                        },
+                      });
+                    }}
+                    onBlur={(e) => {
+                      const base = settingsRef.current ?? settings;
+                      const value = e.target.value.trim() || 'default';
+                      void persist(
+                        {
+                          ...base,
+                          remoteControl: {
+                            ...base.remoteControl,
+                            profileName: value,
+                          },
+                        },
+                        t('saved')
+                      );
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') e.currentTarget.blur();
+                    }}
+                    placeholder="例如 daily 或 work"
+                    className="w-full rounded-xl bg-[var(--fill)] px-3 py-2 font-mono text-xs text-[var(--text)] outline-none focus:bg-[var(--input-focus)] focus:ring-2 focus:ring-[#0071e3]/25"
+                  />
+                </div>
                 <div className="space-y-1">
                   <label className="text-[11px] font-medium text-[var(--text-2)]">
                     Bridge Base URL
@@ -1664,6 +1775,91 @@ export default function App() {
                   </p>
                 </div>
               </div>
+            </section>
+
+            {/* Section 0.6: Action Recorder -> Deterministic browser_run_batch JSON */}
+            <section className="glass-panel rounded-[22px] p-5 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="flex items-start gap-3 min-w-0 flex-1">
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#ff3b30]/12 text-[#ff3b30]">
+                    <Play className="h-4.5 w-4.5" />
+                  </div>
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-[13.5px] font-semibold tracking-[-0.01em] text-[var(--text)]">
+                        操作录制（一键生成 browser_run_batch 脚本）
+                      </h2>
+                      {recorderState?.active && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-[#ff3b30]/14 px-2 py-0.5 text-[10.5px] font-medium text-[#ff3b30]">
+                          <span className="h-1.5 w-1.5 rounded-full bg-[#ff3b30] animate-pulse" />
+                          录制中
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs leading-relaxed text-[var(--text-2)]">
+                      在目标网页正常演示一遍点击、输入、滚动与框选商品卡片（自动跳过密码等敏感输入），直接生成可供 MCP 复用的批量动作 JSON，免去手写选择器。
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {recorderState?.active ? (
+                    <button
+                      type="button"
+                      onClick={() => void handleStopRecorder()}
+                      className="rounded-full bg-[#ff3b30] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#e03228] cursor-pointer"
+                    >
+                      停止录制
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void handleStartRecorder()}
+                      className="rounded-full bg-[#0071e3] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#0062c4] cursor-pointer"
+                    >
+                      开始录制当前网页
+                    </button>
+                  )}
+                  {(recorderState?.batchPayload.steps.length ?? 0) > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void handleClearRecorder()}
+                      className="rounded-full bg-[var(--fill)] px-3 py-1.5 text-xs font-medium text-[var(--text-2)] hover:bg-[var(--fill-hover)] cursor-pointer"
+                    >
+                      清空
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {(recorderState?.batchPayload.steps.length ?? 0) > 0 && recorderState && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-medium text-[var(--text-2)]">
+                      已生成 {recorderState.batchPayload.steps.length} 步批量动作序列（可直接作为 browser_run_batch 入参）
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyRecordedBatch()}
+                      className="inline-flex items-center gap-1 rounded-full bg-[var(--fill)] px-2.5 py-1 text-[10.5px] font-medium text-[var(--text-body)] hover:bg-[var(--fill-hover)] cursor-pointer"
+                    >
+                      {recorderCopied ? (
+                        <>
+                          <Check className="h-3 w-3 text-[#30d158]" />
+                          <span>{t('copied')}</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3 w-3" />
+                          <span>复制 Batch JSON</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                  <pre className="max-h-60 overflow-auto rounded-2xl bg-[var(--fill-subtle)] p-3 font-mono text-[11px] leading-relaxed text-[var(--text-body)]">
+                    {JSON.stringify(recorderState.batchPayload, null, 2)}
+                  </pre>
+                </div>
+              )}
             </section>
 
             {/* Section 1: Scheduled Monitors (chrome.alarms) */}

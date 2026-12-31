@@ -3,9 +3,16 @@ import { AgentRunner } from '@/core/agent/runner';
 import { generateSkillFromTurn } from '@/core/agent/skill-generator';
 import { listProviderModels, testProviderConnection } from '@/core/llm';
 import { fetchBridgeMcpTools, reloadBridgeMcp } from '@/core/mcp/client';
+import {
+  compileRecordedEventsToBatch,
+  type RecordedEvent,
+  type RecorderStateSnapshot,
+} from '@/core/recorder/generator';
 import { RemoteControlClient } from '@/core/remote/client';
+import { sendContentAction } from '@/core/browser/controller';
 import { parseAlarmTaskId, syncScheduledAlarms } from '@/core/workflows/scheduler';
 import type {
+  BackgroundEvent,
   BackgroundRequest,
   ContentToBackgroundMessage,
 } from '@/shared/messages';
@@ -20,6 +27,38 @@ import {
 export default defineBackground(() => {
   const runner = new AgentRunner();
   const remoteClient = new RemoteControlClient(runner);
+
+  // Action Recorder state -> compiles user interactions into deterministic browser_run_batch JSON
+  let recorderActive = false;
+  let recorderTabId: number | null = null;
+  let recorderEvents: RecordedEvent[] = [];
+
+  function getRecorderSnapshot(): RecorderStateSnapshot {
+    return {
+      active: recorderActive,
+      tabId: recorderTabId,
+      events: [...recorderEvents],
+      batchPayload: compileRecordedEventsToBatch(recorderEvents),
+    };
+  }
+
+  function emitRecorderState() {
+    const evt: BackgroundEvent = {
+      type: 'RECORDER_STATE_UPDATE',
+      recorder: getRecorderSnapshot(),
+    };
+    chrome.runtime.sendMessage(evt).catch(() => {});
+  }
+
+  async function stopRecorder() {
+    const prevTab = recorderTabId;
+    recorderActive = false;
+    recorderTabId = null;
+    if (prevTab !== null) {
+      await sendContentAction(prevTab, { type: 'CS_SET_RECORDER', active: false }).catch(() => {});
+    }
+    emitRecorderState();
+  }
 
   async function enableSidePanelOnActionClick() {
     try {
@@ -150,9 +189,23 @@ export default defineBackground(() => {
   });
 
   // Auto-release control if user drags controlled tab out of AnySail tab group
-  chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     if (changeInfo.groupId !== undefined) {
       runner.handleTabGroupChanged(tabId, changeInfo.groupId);
+    }
+    if (recorderActive && recorderTabId === tabId) {
+      if (changeInfo.status === 'complete' && tab.url && /^https?:\/\//i.test(tab.url)) {
+        const last = recorderEvents[recorderEvents.length - 1];
+        if (!last || last.kind !== 'navigate' || last.url !== tab.url) {
+          recorderEvents.push({
+            kind: 'navigate',
+            url: tab.url,
+            timestamp: Date.now(),
+          });
+          emitRecorderState();
+        }
+        void sendContentAction(tabId, { type: 'CS_SET_RECORDER', active: true }).catch(() => {});
+      }
     }
   });
 
@@ -168,6 +221,21 @@ export default defineBackground(() => {
 
       if (message.type === 'CS_USER_INTERRUPT') {
         runner.stop(message.reason);
+        sendResponse({ ok: true });
+        return;
+      }
+
+      if (message.type === 'CS_RECORDER_EVENT') {
+        if (recorderActive) {
+          recorderEvents.push(message.event);
+          emitRecorderState();
+        }
+        sendResponse({ ok: true });
+        return;
+      }
+
+      if (message.type === 'CS_RECORDER_STOP_REQUEST') {
+        void stopRecorder();
         sendResponse({ ok: true });
         return;
       }
@@ -304,6 +372,67 @@ export default defineBackground(() => {
             case 'REMOTE_RECONNECT': {
               await remoteClient.syncFromSettings();
               sendResponse({ ok: true, status: remoteClient.getStatus() });
+              return;
+            }
+
+            case 'RECORDER_GET_STATE': {
+              sendResponse({ ok: true, recorder: getRecorderSnapshot() });
+              return;
+            }
+
+            case 'RECORDER_CLEAR': {
+              recorderEvents = [];
+              emitRecorderState();
+              sendResponse({ ok: true, recorder: getRecorderSnapshot() });
+              return;
+            }
+
+            case 'RECORDER_STOP': {
+              await stopRecorder();
+              sendResponse({ ok: true, recorder: getRecorderSnapshot() });
+              return;
+            }
+
+            case 'RECORDER_START': {
+              let targetTab: chrome.tabs.Tab | null = null;
+              if (message.tabId !== undefined) {
+                targetTab = await chrome.tabs.get(message.tabId).catch(() => null);
+              }
+              if (!targetTab) {
+                const tabs = await chrome.tabs.query({ lastFocusedWindow: true });
+                targetTab =
+                  tabs.find(
+                    (t) =>
+                      t.active &&
+                      t.url &&
+                      /^https?:\/\//i.test(t.url)
+                  ) ??
+                  tabs.find((t) => t.url && /^https?:\/\//i.test(t.url)) ??
+                  null;
+              }
+              if (!targetTab || targetTab.id === undefined || !targetTab.url) {
+                sendResponse({
+                  ok: false,
+                  error: '请先打开一个普通网页（http/https），再点击开始录制。',
+                });
+                return;
+              }
+              recorderActive = true;
+              recorderTabId = targetTab.id;
+              recorderEvents = [
+                {
+                  kind: 'navigate',
+                  url: targetTab.url,
+                  timestamp: Date.now(),
+                },
+              ];
+              await chrome.tabs.update(targetTab.id, { active: true }).catch(() => {});
+              await sendContentAction(targetTab.id, {
+                type: 'CS_SET_RECORDER',
+                active: true,
+              });
+              emitRecorderState();
+              sendResponse({ ok: true, recorder: getRecorderSnapshot() });
               return;
             }
 

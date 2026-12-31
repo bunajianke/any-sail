@@ -296,3 +296,160 @@ export async function cdpInsertText(
   }
   return true;
 }
+
+export interface CapturedNetworkResponse {
+  url: string;
+  status: number;
+  mimeType: string;
+  body: unknown;
+}
+
+/**
+ * Transient, on-demand CDP Network response capture.
+ * Attaches chrome.debugger only for the duration of this single capture, waits for the
+ * first response whose URL matches `urlPattern`, reads its body, and immediately detaches
+ * if it was not attached before.
+ */
+export async function cdpCaptureNetworkResponse(
+  tabId: number,
+  options: {
+    urlPattern: string;
+    navigateUrl?: string;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  }
+): Promise<CapturedNetworkResponse> {
+  const pattern = options.urlPattern.trim();
+  if (!pattern) {
+    throw new Error('capture_network 需要提供 url_pattern（URL 子串或正则表达式）');
+  }
+
+  const wasAttached = attachedTabs.has(tabId);
+  const attached = await attachCdp(tabId);
+  if (!attached) {
+    throw new Error(
+      '按需网络捕获需要授予 debugger 权限（请先在 AnySail 设置 -> 安全与策略 中开启一次原生 CDP 模式完成授权）'
+    );
+  }
+
+  let regex: RegExp | null = null;
+  if (pattern.startsWith('/') && pattern.lastIndexOf('/') > 0) {
+    const lastSlash = pattern.lastIndexOf('/');
+    try {
+      regex = new RegExp(pattern.slice(1, lastSlash), pattern.slice(lastSlash + 1) || 'i');
+    } catch {
+      regex = null;
+    }
+  }
+  const matchesUrl = (candidate: string): boolean =>
+    regex ? regex.test(candidate) : candidate.toLowerCase().includes(pattern.toLowerCase());
+
+  const timeoutMs = Math.min(20_000, Math.max(1000, Math.round(options.timeoutMs ?? 8000)));
+  const matchedMeta = new Map<string, { url: string; status: number; mimeType: string }>();
+
+  try {
+    await sendCdpCommand(tabId, 'Network.enable', {});
+
+    const captured = await new Promise<CapturedNetworkResponse>((resolve, reject) => {
+      let settled = false;
+
+      const finish = (err?: Error, value?: CapturedNetworkResponse) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        chrome.debugger.onEvent.removeListener(onEvent);
+        options.signal?.removeEventListener('abort', onAbort);
+        if (err) reject(err);
+        else resolve(value!);
+      };
+
+      const onAbort = () => finish(new Error('网络捕获已被中止'));
+
+      const timer = setTimeout(() => {
+        finish(new Error(`在 ${timeoutMs}ms 内未捕获到匹配「${pattern}」的网络响应`));
+      }, timeoutMs);
+
+      const onEvent = (
+        source: chrome.debugger.Debuggee,
+        method: string,
+        rawParams?: object
+      ) => {
+        const params = rawParams as Record<string, unknown> | undefined;
+        if (source.tabId !== tabId || !params) return;
+
+        if (method === 'Network.responseReceived') {
+          const requestId = String(params.requestId ?? '');
+          const response = params.response as
+            | { url?: string; status?: number; mimeType?: string }
+            | undefined;
+          if (requestId && response?.url && matchesUrl(response.url)) {
+            matchedMeta.set(requestId, {
+              url: response.url,
+              status: Number(response.status ?? 200),
+              mimeType: String(response.mimeType ?? 'application/json'),
+            });
+          }
+          return;
+        }
+
+        if (method === 'Network.loadingFinished') {
+          const requestId = String(params.requestId ?? '');
+          const meta = matchedMeta.get(requestId);
+          if (!meta) return;
+          matchedMeta.delete(requestId);
+
+          void sendCdpCommand(tabId, 'Network.getResponseBody', { requestId })
+            .then((res) => {
+              const payload = res as { body?: string; base64Encoded?: boolean } | undefined;
+              let rawText = payload?.body ?? '';
+              if (payload?.base64Encoded && rawText) {
+                try {
+                  rawText = atob(rawText);
+                } catch {
+                  // Keep raw if decode fails
+                }
+              }
+              let parsedBody: unknown = rawText;
+              const trimmed = rawText.trim();
+              if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+                try {
+                  parsedBody = JSON.parse(trimmed);
+                } catch {
+                  parsedBody = rawText;
+                }
+              }
+              finish(undefined, {
+                url: meta.url,
+                status: meta.status,
+                mimeType: meta.mimeType,
+                body: parsedBody,
+              });
+            })
+            .catch((err) => {
+              finish(
+                new Error(
+                  `读取响应体失败：${err instanceof Error ? err.message : String(err)}`
+                )
+              );
+            });
+        }
+      };
+
+      chrome.debugger.onEvent.addListener(onEvent);
+      options.signal?.addEventListener('abort', onAbort, { once: true });
+
+      if (options.navigateUrl) {
+        void chrome.tabs.update(tabId, { url: options.navigateUrl }).catch((err) => {
+          finish(err instanceof Error ? err : new Error(String(err)));
+        });
+      }
+    });
+
+    return captured;
+  } finally {
+    await sendCdpCommand(tabId, 'Network.disable', {}).catch(() => {});
+    if (!wasAttached) {
+      await detachCdp(tabId);
+    }
+  }
+}

@@ -34,6 +34,7 @@ export function getDefaultSettings(): ExtensionSettings {
       baseUrl: 'http://127.0.0.1:4319/v1',
       apiKey: '',
       allowTaskDelegation: true,
+      profileName: 'default',
     },
     scriptExecution: {
       enabled: false,
@@ -90,6 +91,11 @@ export async function loadSettings(): Promise<ExtensionSettings> {
       apiKey:
         typeof raw.remoteControl?.apiKey === 'string' ? raw.remoteControl.apiKey : '',
       allowTaskDelegation: raw.remoteControl?.allowTaskDelegation !== false,
+      profileName:
+        typeof raw.remoteControl?.profileName === 'string' &&
+        raw.remoteControl.profileName.trim()
+          ? raw.remoteControl.profileName.trim()
+          : 'default',
     },
     scriptExecution: {
       enabled: Boolean(raw.scriptExecution?.enabled),

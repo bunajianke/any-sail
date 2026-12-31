@@ -275,6 +275,8 @@ export const ANYSAIL_MCP_TOOLS: ExposedMcpTool[] = [
                 enum: [
                   'open_tab',
                   'navigate',
+                  'switch_tab',
+                  'close_tab',
                   'click',
                   'type',
                   'scroll',
@@ -285,9 +287,15 @@ export const ANYSAIL_MCP_TOOLS: ExposedMcpTool[] = [
               },
               label: { type: 'string', description: 'Optional human-readable step name.' },
               url: { type: 'string', description: 'Target http(s) URL for open_tab / navigate.' },
+              tab_id: { type: 'integer', description: 'Target tab_id for switch_tab / close_tab.' },
               selector: { type: 'string', description: 'CSS selector for click / type / wait.' },
               element_id: { type: 'integer', description: 'Optional snapshot element_id for click / type / scroll.' },
               text: { type: 'string', description: 'Text to type (for type), text to match (for click), or text to wait for (for wait).' },
+              in_iframes: {
+                type: 'boolean',
+                description:
+                  'Set true to also search and click inside cross-origin iframes (e.g. login popups) and evaluate conditions across all frames.',
+              },
               clear_first: { type: 'boolean', description: 'Clear input before typing (default true).' },
               press_enter: { type: 'boolean', description: 'Press Enter after typing.' },
               direction: { type: 'string', enum: ['down', 'up', 'top', 'bottom'] },
@@ -328,8 +336,63 @@ export const ANYSAIL_MCP_TOOLS: ExposedMcpTool[] = [
           type: 'boolean',
           description: 'Stop immediately at the first failing non-optional step (default true).',
         },
+        jitter_ms: {
+          oneOf: [
+            { type: 'integer' },
+            { type: 'array', items: { type: 'integer' }, minItems: 2, maxItems: 2 },
+          ],
+          description:
+            'Optional human-like random delay (ms) between executed steps, e.g. [200, 600] or 400 (capped at 3000ms).',
+        },
       },
       required: ['steps'],
+    },
+  },
+  {
+    name: 'browser_screenshot',
+    browserTool: 'screenshot',
+    kind: 'tool',
+    description:
+      'Capture a visible viewport JPEG screenshot of the active (or specified) Chrome tab. Returns an MCP image block plus URL/title metadata so external vision-capable AI agents can inspect QR codes, CAPTCHAs, or visual layouts.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tab_id: { type: 'integer', description: 'Optional tab_id to activate and capture.' },
+        quality: {
+          type: 'integer',
+          description: 'Optional JPEG quality 30-90 (default 65).',
+        },
+      },
+    },
+  },
+  {
+    name: 'browser_capture_network',
+    browserTool: 'capture_network',
+    kind: 'tool',
+    description:
+      'On-demand transient CDP Network capture: attaches chrome.debugger briefly, captures the first XHR/Fetch response matching url_pattern, immediately detaches debugger, and returns redacted JSON within the byte limit. Guarded by the Script Extraction opt-in toggle and domain allowlist.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url_pattern: {
+          type: 'string',
+          description: 'Substring or /regex/flags to match the API response URL.',
+        },
+        navigate_url: {
+          type: 'string',
+          description: 'Optional http(s) URL to navigate the tab to after enabling capture.',
+        },
+        tab_id: { type: 'integer', description: 'Optional target tab_id.' },
+        timeout_ms: {
+          type: 'integer',
+          description: 'Wait timeout in ms (1000-20000, default 8000).',
+        },
+        max_bytes: {
+          type: 'integer',
+          description: 'Optional response byte cap override.',
+        },
+      },
+      required: ['url_pattern'],
     },
   },
   {
@@ -421,10 +484,14 @@ async function callBridgeJson(
   return data;
 }
 
+export type McpContentBlock =
+  | { type: 'text'; text: string }
+  | { type: 'image'; data: string; mimeType: string };
+
 export async function dispatchAnySailMcpTool(
   toolName: string,
-  args: Record<string, unknown>
-): Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }> {
+  rawArgs: Record<string, unknown>
+): Promise<{ content: McpContentBlock[]; isError?: boolean }> {
   const spec = ANYSAIL_MCP_TOOLS.find((t) => t.name === toolName);
   if (!spec) {
     return {
@@ -432,6 +499,13 @@ export async function dispatchAnySailMcpTool(
       content: [{ type: 'text', text: `Unknown AnySail MCP tool: ${toolName}` }],
     };
   }
+
+  const profile =
+    typeof rawArgs.profile === 'string' && rawArgs.profile.trim()
+      ? rawArgs.profile.trim()
+      : undefined;
+  const args: Record<string, unknown> = { ...rawArgs };
+  delete args.profile;
 
   try {
     if (spec.kind === 'status') {
@@ -454,6 +528,7 @@ export async function dispatchAnySailMcpTool(
         maxSteps:
           typeof args.max_steps === 'number' ? args.max_steps : undefined,
         source: 'mcp-server',
+        ...(profile ? { profile } : {}),
       });
       const outText =
         typeof res.result === 'string'
@@ -469,6 +544,7 @@ export async function dispatchAnySailMcpTool(
       toolName: spec.browserTool,
       args,
       source: 'mcp-server',
+      ...(profile ? { profile } : {}),
     });
     let innerOk =
       res.result && typeof res.result === 'object' && 'ok' in res.result
@@ -482,12 +558,51 @@ export async function dispatchAnySailMcpTool(
           : JSON.stringify(res.result ?? res, null, 2);
     if (innerOk && payload.trim().startsWith('{')) {
       try {
-        const parsedPayload = JSON.parse(payload) as { ok?: unknown };
+        const parsedPayload = JSON.parse(payload) as {
+          ok?: unknown;
+          kind?: unknown;
+          mimeType?: unknown;
+          dataBase64?: unknown;
+          url?: unknown;
+          title?: unknown;
+          bytes?: unknown;
+        };
         if (parsedPayload.ok === false) {
           innerOk = false;
+        } else if (
+          parsedPayload.kind === 'screenshot' &&
+          typeof parsedPayload.dataBase64 === 'string'
+        ) {
+          return {
+            isError: false,
+            content: [
+              {
+                type: 'image',
+                data: parsedPayload.dataBase64,
+                mimeType:
+                  typeof parsedPayload.mimeType === 'string'
+                    ? parsedPayload.mimeType
+                    : 'image/jpeg',
+              },
+              {
+                type: 'text',
+                text: JSON.stringify(
+                  {
+                    ok: true,
+                    url: parsedPayload.url ?? '',
+                    title: parsedPayload.title ?? '',
+                    bytes: parsedPayload.bytes ?? 0,
+                    mimeType: parsedPayload.mimeType ?? 'image/jpeg',
+                  },
+                  null,
+                  2
+                ),
+              },
+            ],
+          };
         }
       } catch {
-        // Not a JSON error object
+        // Not a JSON error/screenshot object
       }
     }
     return {
@@ -542,7 +657,7 @@ function startStdioMcpServer() {
         result: {
           protocolVersion: '2024-11-05',
           capabilities: { tools: {} },
-          serverInfo: { name: 'anysail-browser-mcp', version: '0.4.0' },
+          serverInfo: { name: 'anysail-browser-mcp', version: '0.5.0' },
         },
       });
       return;
@@ -561,7 +676,20 @@ function startStdioMcpServer() {
           tools: ANYSAIL_MCP_TOOLS.map((t) => ({
             name: t.name,
             description: t.description,
-            inputSchema: t.inputSchema,
+            inputSchema:
+              t.kind === 'status'
+                ? t.inputSchema
+                : {
+                    ...t.inputSchema,
+                    properties: {
+                      ...((t.inputSchema.properties as Record<string, unknown> | undefined) ?? {}),
+                      profile: {
+                        type: 'string',
+                        description:
+                          'Optional Chrome instance profile name (e.g. "daily", "work") when multiple Chrome instances are connected.',
+                      },
+                    },
+                  },
           })),
         },
       });

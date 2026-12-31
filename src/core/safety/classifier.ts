@@ -58,6 +58,8 @@ export function assessToolRisk(
     case 'ask_user':
     case 'finish_task':
     case 'eval_extract':
+    case 'screenshot':
+    case 'capture_network':
       return { level: 'low', reason: '只读或受白名单保护的结构化提取操作' };
 
     case 'run_batch': {
